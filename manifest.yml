@@ -1,4 +1,7 @@
 modules:
+  webtrigger:
+    - key: fixit-web
+      function: web-fn
   jiraServiceManagement:queuePage:
     - key: fixit-codegeist-hello-world-queue-page
       resource: main
@@ -7,6 +10,8 @@ modules:
       render: native
       title: fixit-codegeist
   function:
+    - key: web-fn
+      handler: index.webHandler
     - key: resolver
       handler: index.handler
 resources:
