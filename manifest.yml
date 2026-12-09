@@ -1,0 +1,20 @@
+modules:
+  jiraServiceManagement:queuePage:
+    - key: fixit-codegeist-hello-world-queue-page
+      resource: main
+      resolver:
+        function: resolver
+      render: native
+      title: fixit-codegeist
+  function:
+    - key: resolver
+      handler: index.handler
+resources:
+  - key: main
+    path: src/frontend/index.jsx
+app:
+  runtime:
+    name: nodejs24.x
+    memoryMB: 256
+    architecture: arm64
+  id: ari:cloud:ecosystem::app/1924adb1-9966-4b2f-bf6c-5754a5cf8afb
