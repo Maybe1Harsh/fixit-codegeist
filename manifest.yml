@@ -1,4 +1,26 @@
 modules:
+  rovo:agent:
+    - key: fixit-agent
+      name: Fix It Technician Copilot
+      description: Helps facilities technicians triage Fix It tickets.
+      prompt: >
+        You help facilities technicians fix reported problems quickly.
+        Use the get-fixit-ticket action to read the ticket summary and description,
+        then suggest safe first checks.
+      actions:
+        - get-fixit-ticket
+  rovo:action:
+    - key: get-fixit-ticket
+      name: Get Fix It Ticket
+      function: rovo-fn
+      actionVerb: GET
+      description: Reads a Jira issue by key (e.g. FIX-1)
+      inputs:
+        issueKey:
+          title: Issue Key
+          type: string
+          required: true
+          description: The JSM ticket key such as FIX-1
   webtrigger:
     - key: fixit-web
       function: web-fn
@@ -10,6 +32,8 @@ modules:
       render: native
       title: fixit-codegeist
   function:
+    - key: rovo-fn
+      handler: index.getTicketAction
     - key: web-fn
       handler: index.webHandler
     - key: resolver

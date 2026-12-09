@@ -95,3 +95,14 @@ export const webHandler = async (req) => {
     </body></html>`
   };
 };
+export const getTicketAction = async ({ issueKey }) => {
+  const res = await api.asApp().requestJira(route`/rest/api/3/issue/${issueKey}?fields=summary,status,priority,description`);
+  if (!res.ok) return { error: `Failed to fetch ${issueKey}: ${res.status}` };
+  const data = await res.json();
+  return {
+    key: data.key,
+    summary: data.fields.summary,
+    status: data.fields.status?.name,
+    priority: data.fields.priority?.name
+  };
+};
