@@ -9,7 +9,7 @@ modules:
         then suggest safe first checks.
       actions:
         - get-fixit-ticket
-  rovo:action:
+  action:
     - key: get-fixit-ticket
       name: Get Fix It Ticket
       function: rovo-fn
@@ -50,6 +50,7 @@ app:
 
 permissions:
   scopes:
+    - storage:app
     - write:jira-work
     - read:jira-work
     - read:servicedesk-request
