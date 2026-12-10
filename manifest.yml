@@ -1,4 +1,4 @@
-modules:
+\modules:
   rovo:agent:
     - key: fixit-agent
       name: Fix It Technician Copilot

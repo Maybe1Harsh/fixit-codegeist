@@ -4,6 +4,7 @@ import { kvs } from '@forge/kvs';
 export { handler } from './resolvers';
 
 const SECRET = process.env.TOKEN_SECRET || 'dev-fallback-secret';
+const DEMO_ENABLED = process.env.DEMO_MODE === 'true';
 
 function signAsset(assetId) {
   return crypto.createHmac('sha256', SECRET).update(assetId).digest('hex').slice(0, 16);
@@ -35,6 +36,8 @@ function friendlyStatus(jiraStatus) {
   if (s.includes('assigned') || s.includes('pending')) return { label: 'Technician assigned', closed: false };
   return { label: 'Reported', closed: false };
 }
+
+const sleep = (ms) => new Promise(r => setTimeout(r, ms));
 
 async function checkRateLimit(assetId) {
   const minuteBucket = Math.floor(Date.now() / 60000);
@@ -83,6 +86,110 @@ async function ensureDemoAsset() {
   return { asset, sig: signAsset(id) };
 }
 
+async function getActiveOpenRecord(openKey) {
+  const openRec = await kvs.get(openKey);
+  if (!openRec || !openRec.issueKey) return null;
+  const chk = await api.asApp().requestJira(route`/rest/api/3/issue/${openRec.issueKey}?fields=status,priority`);
+  if (!chk.ok) {
+    await kvs.delete(openKey);
+    return null;
+  }
+  const chkData = await chk.json();
+  const st = friendlyStatus(chkData.fields?.status?.name);
+  if (st.closed) {
+    await kvs.delete(openKey);
+    return null;
+  }
+  return openRec;
+}
+
+async function collapseIntoOpenTicket(openKey, openRec, assetId, asset, note, reporterId, photoBase64) {
+  const reporters = Array.isArray(openRec.reporterIds) ? openRec.reporterIds : [];
+  if (!reporters.includes(reporterId)) reporters.push(reporterId);
+  const count = reporters.length;
+
+  const { priority, isSafety } = computePriority(count, asset.category);
+  const prevPriority = openRec.priority || 'Medium';
+
+  await addInternalComment(openRec.issueKey, `Additional QR report (Unique reporters: ${count}): "${note}"`);
+  await attachPhoto(openRec.issueKey, photoBase64);
+
+  const labels = ['fixit', `asset-${assetId}`, `cat-${asset.category}`];
+  const updateFields = { labels };
+  if (priority !== prevPriority) {
+    updateFields.priority = { name: priority };
+  }
+
+  await api.asApp().requestJira(route`/rest/api/3/issue/${openRec.issueKey}`, {
+    method: 'PUT',
+    headers: { 'Accept': 'application/json', 'Content-Type': 'application/json' },
+    body: JSON.stringify({ fields: updateFields })
+  });
+
+  if (priority !== prevPriority) {
+    const reason = isSafety
+      ? `Escalated to ${priority}: ${count} unique reporters on safety-sensitive category (${asset.category}).`
+      : `Escalated to ${priority}: ${count} unique reporters reached threshold.`;
+    await addInternalComment(openRec.issueKey, reason);
+  }
+
+  openRec.reporterIds = reporters;
+  openRec.count = count;
+  openRec.priority = priority;
+  await kvs.set(openKey, openRec);
+
+  return { ok: true, collapsed: true, issueKey: openRec.issueKey, count, priority, status: 'Reported' };
+}
+
+async function createNewTicket(openKey, assetId, asset, note, reporterId, photoBase64) {
+  const sdRes = await api.asApp().requestJira(route`/rest/servicedeskapi/servicedesk`);
+  const sdData = await sdRes.json();
+  const desk = (sdData.values || []).find(d => d.projectKey === 'FIX');
+  if (!desk) throw new Error('FIX service desk not found');
+
+  const rtRes = await api.asApp().requestJira(route`/rest/servicedeskapi/servicedesk/${desk.id}/requesttype`);
+  const rtData = await rtRes.json();
+  const reqType = (rtData.values || [])[0];
+
+  const createRes = await api.asApp().requestJira(route`/rest/servicedeskapi/request`, {
+    method: 'POST',
+    headers: { 'Accept': 'application/json', 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      serviceDeskId: desk.id,
+      requestTypeId: reqType.id,
+      requestFieldValues: {
+        summary: `[${asset.name}] ${note}`,
+        description: `Asset: ${asset.name}\nLocation: ${asset.location}\nCategory: ${asset.category}\nReported note: ${note}`
+      }
+    })
+  });
+  const ticket = await createRes.json();
+  if (!createRes.ok) throw new Error(ticket.errorMessage || 'Failed to create JSM request');
+
+  const { priority, isSafety } = computePriority(1, asset.category);
+  await api.asApp().requestJira(route`/rest/api/3/issue/${ticket.issueKey}`, {
+    method: 'PUT',
+    headers: { 'Accept': 'application/json', 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      fields: {
+        priority: { name: priority },
+        labels: ['fixit', `asset-${assetId}`, `cat-${asset.category}`]
+      }
+    })
+  });
+
+  if (isSafety) {
+    await addInternalComment(ticket.issueKey, `Auto-triaged to ${priority}: safety-sensitive category (${asset.category}).`);
+  }
+
+  await attachPhoto(ticket.issueKey, photoBase64);
+
+  const newRec = { issueKey: ticket.issueKey, reporterIds: [reporterId], count: 1, priority, createdAt: new Date().toISOString() };
+  await kvs.set(openKey, newRec);
+
+  return { ok: true, collapsed: false, issueKey: ticket.issueKey, count: 1, priority, status: 'Reported' };
+}
+
 export const webHandler = async (req) => {
   const q = req.queryParameters || {};
   const assetId = Array.isArray(q.asset) ? q.asset[0] : q.asset;
@@ -90,6 +197,9 @@ export const webHandler = async (req) => {
   const demo = Array.isArray(q.demo) ? q.demo[0] : q.demo;
 
   if (demo === '1') {
+    if (!DEMO_ENABLED) {
+      return { statusCode: 403, headers: { 'Content-Type': ['text/html'] }, body: '<h3>Demo seeding is disabled in this environment.</h3>' };
+    }
     const { asset, sig: demoSig } = await ensureDemoAsset();
     return {
       statusCode: 200,
@@ -113,6 +223,7 @@ export const webHandler = async (req) => {
 
   const asset = (await kvs.get(`asset:${assetId}`)) || { id: assetId, name: assetId, location: 'Facility', category: 'general' };
   const openKey = `open:${assetId}`;
+  const claimKey = `claim:${assetId}`;
 
   if (req.method === 'POST') {
     try {
@@ -127,119 +238,51 @@ export const webHandler = async (req) => {
         return { statusCode: 400, headers: { 'Content-Type': ['application/json'] }, body: JSON.stringify({ error: 'Please enter a short note.' }) };
       }
 
-      let openRec = await kvs.get(openKey);
-
-      // Verify existing ticket is still open in Jira
-      if (openRec && openRec.issueKey) {
-        const chk = await api.asApp().requestJira(route`/rest/api/3/issue/${openRec.issueKey}?fields=status,priority`);
-        if (chk.ok) {
-          const chkData = await chk.json();
-          const st = friendlyStatus(chkData.fields?.status?.name);
-          if (st.closed) {
-            openRec = null;
-            await kvs.delete(openKey);
-          }
-        } else {
-          openRec = null;
-          await kvs.delete(openKey);
-        }
+      // Fast-path if ticket already exists
+      const existing = await getActiveOpenRecord(openKey);
+      if (existing) {
+        const resBody = await collapseIntoOpenTicket(openKey, existing, assetId, asset, note, reporterId, payload.photoBase64);
+        return { statusCode: 200, headers: { 'Content-Type': ['application/json'] }, body: JSON.stringify(resBody) };
       }
 
-      // Case 4b: Existing open ticket -> collapse duplicate
-      if (openRec) {
-        const reporters = Array.isArray(openRec.reporterIds) ? openRec.reporterIds : [];
-        const isNewReporter = !reporters.includes(reporterId);
-        if (isNewReporter) reporters.push(reporterId);
-        const count = reporters.length;
-
-        const { priority, isSafety } = computePriority(count, asset.category);
-        const prevPriority = openRec.priority || 'Medium';
-
-        await addInternalComment(openRec.issueKey, `Additional QR report (Unique reporters: ${count}): "${note}"`);
-        await attachPhoto(openRec.issueKey, payload.photoBase64);
-
-        const labels = ['fixit', `asset-${assetId}`, `cat-${asset.category}`];
-        const updateFields = { labels };
-        if (priority !== prevPriority) {
-          updateFields.priority = { name: priority };
-        }
-
-        await api.asApp().requestJira(route`/rest/api/3/issue/${openRec.issueKey}`, {
-          method: 'PUT',
-          headers: { 'Accept': 'application/json', 'Content-Type': 'application/json' },
-          body: JSON.stringify({ fields: updateFields })
-        });
-
-        if (priority !== prevPriority) {
-          const reason = isSafety
-            ? `Escalated to ${priority}: ${count} unique reporters on safety-sensitive category (${asset.category}).`
-            : `Escalated to ${priority}: ${count} unique reporters reached threshold.`;
-          await addInternalComment(openRec.issueKey, reason);
-        }
-
-        openRec.reporterIds = reporters;
-        openRec.count = count;
-        openRec.priority = priority;
-        await kvs.set(openKey, openRec);
-
-        return {
-          statusCode: 200,
-          headers: { 'Content-Type': ['application/json'] },
-          body: JSON.stringify({ ok: true, collapsed: true, issueKey: openRec.issueKey, count, priority, status: 'Reported' })
-        };
+      // Clear stale claim (> 60s old) before atomic claim attempt
+      const existingClaim = await kvs.get(claimKey);
+      if (existingClaim && existingClaim.at && (Date.now() - existingClaim.at > 60000)) {
+        await kvs.delete(claimKey);
       }
 
-      // Case 4a: No open ticket -> create JSM request
-      const sdRes = await api.asApp().requestJira(route`/rest/servicedeskapi/servicedesk`);
-      const sdData = await sdRes.json();
-      const desk = (sdData.values || []).find(d => d.projectKey === 'FIX');
-      if (!desk) return { statusCode: 400, headers: { 'Content-Type': ['application/json'] }, body: JSON.stringify({ error: 'FIX service desk not found' }) };
-
-      const rtRes = await api.asApp().requestJira(route`/rest/servicedeskapi/servicedesk/${desk.id}/requesttype`);
-      const rtData = await rtRes.json();
-      const reqType = (rtData.values || [])[0];
-
-      const createRes = await api.asApp().requestJira(route`/rest/servicedeskapi/request`, {
-        method: 'POST',
-        headers: { 'Accept': 'application/json', 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          serviceDeskId: desk.id,
-          requestTypeId: reqType.id,
-          requestFieldValues: {
-            summary: `[${asset.name}] ${note}`,
-            description: `Asset: ${asset.name}\nLocation: ${asset.location}\nCategory: ${asset.category}\nReported note: ${note}`
-          }
-        })
-      });
-      const ticket = await createRes.json();
-      if (!createRes.ok) return { statusCode: createRes.status, headers: { 'Content-Type': ['application/json'] }, body: JSON.stringify(ticket) };
-
-      const { priority, isSafety } = computePriority(1, asset.category);
-      await api.asApp().requestJira(route`/rest/api/3/issue/${ticket.issueKey}`, {
-        method: 'PUT',
-        headers: { 'Accept': 'application/json', 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          fields: {
-            priority: { name: priority },
-            labels: ['fixit', `asset-${assetId}`, `cat-${asset.category}`]
-          }
-        })
-      });
-
-      if (isSafety) {
-        await addInternalComment(ticket.issueKey, `Auto-triaged to ${priority}: safety-sensitive category (${asset.category}).`);
+      // Atomic lock via FAIL_IF_EXISTS
+      let wonLock = false;
+      try {
+        await kvs.set(claimKey, { at: Date.now() }, { keyPolicy: 'FAIL_IF_EXISTS' });
+        wonLock = true;
+      } catch (_lockErr) {
+        wonLock = false;
       }
 
-      await attachPhoto(ticket.issueKey, payload.photoBase64);
-
-      const newRec = { issueKey: ticket.issueKey, reporterIds: [reporterId], count: 1, priority, createdAt: new Date().toISOString() };
-      await kvs.set(openKey, newRec);
-
-      return {
-        statusCode: 200,
-        headers: { 'Content-Type': ['application/json'] },
-        body: JSON.stringify({ ok: true, collapsed: false, issueKey: ticket.issueKey, count: 1, priority, status: 'Reported' })
-      };
+      if (wonLock) {
+        try {
+          // Re-check inside lock in case another winner finished just before
+          const insideOpen = await getActiveOpenRecord(openKey);
+          const resBody = insideOpen
+            ? await collapseIntoOpenTicket(openKey, insideOpen, assetId, asset, note, reporterId, payload.photoBase64)
+            : await createNewTicket(openKey, assetId, asset, note, reporterId, payload.photoBase64);
+          return { statusCode: 200, headers: { 'Content-Type': ['application/json'] }, body: JSON.stringify(resBody) };
+        } finally {
+          await kvs.delete(claimKey);
+        }
+      } else {
+        // Loser: poll openKey up to 3 times (~1s apart) while winner finishes creating the ticket
+        for (let attempt = 0; attempt < 3; attempt++) {
+          await sleep(1000);
+          const winnerOpen = await getActiveOpenRecord(openKey);
+          if (winnerOpen) {
+            const resBody = await collapseIntoOpenTicket(openKey, winnerOpen, assetId, asset, note, reporterId, payload.photoBase64);
+            return { statusCode: 200, headers: { 'Content-Type': ['application/json'] }, body: JSON.stringify(resBody) };
+          }
+        }
+        return { statusCode: 503, headers: { 'Content-Type': ['application/json'] }, body: JSON.stringify({ error: 'Report in progress by another user—please tap Submit again.' }) };
+      }
     } catch (err) {
       return { statusCode: 500, headers: { 'Content-Type': ['application/json'] }, body: JSON.stringify({ error: err.message }) };
     }
@@ -247,20 +290,18 @@ export const webHandler = async (req) => {
 
   // GET: check live status if an open ticket exists
   let existingStatus = null;
-  const openRec = await kvs.get(openKey);
-  if (openRec && openRec.issueKey) {
+  const openRec = await getActiveOpenRecord(openKey);
+  if (openRec) {
     const chk = await api.asApp().requestJira(route`/rest/api/3/issue/${openRec.issueKey}?fields=status,priority`);
     if (chk.ok) {
       const chkData = await chk.json();
       const st = friendlyStatus(chkData.fields?.status?.name);
-      if (!st.closed) {
-        existingStatus = {
-          issueKey: openRec.issueKey,
-          status: st.label,
-          count: openRec.count || 1,
-          priority: chkData.fields?.priority?.name || openRec.priority || 'Medium'
-        };
-      }
+      existingStatus = {
+        issueKey: openRec.issueKey,
+        status: st.label,
+        count: openRec.count || 1,
+        priority: chkData.fields?.priority?.name || openRec.priority || 'Medium'
+      };
     }
   }
 
