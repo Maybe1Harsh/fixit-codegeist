@@ -17,6 +17,7 @@
     "@forge/kvs": "^2.1.4",
     "@forge/react": "12.6.0-next.2",
     "@forge/resolver": "2.0.2",
+    "qrcode": "^1.5.4",
     "react": "^18.2.0"
   }
 }
