@@ -1,13 +1,13 @@
-import crypto from 'crypto';
-import api, { route } from '@forge/api';
+ï»¿import crypto from 'crypto';
+import QRCode from 'qrcode';
+import api, { route, webTrigger } from '@forge/api';
 import { kvs } from '@forge/kvs';
 export { handler } from './resolvers';
 
 const SECRET = process.env.TOKEN_SECRET || 'dev-fallback-secret';
-const DEMO_ENABLED = process.env.DEMO_MODE === 'true';
 
-function signAsset(assetId) {
-  return crypto.createHmac('sha256', SECRET).update(assetId).digest('hex').slice(0, 16);
+export function signAsset(assetId) {
+  return crypto.createHmac('sha256', SECRET).update(String(assetId)).digest('hex').slice(0, 16);
 }
 
 function verifySig(assetId, sig) {
@@ -18,7 +18,9 @@ function verifySig(assetId, sig) {
 }
 
 function esc(str) {
-  return String(str || '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+  return String(str || '').replace(/[&<>"']/g, c => ({
+    '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+  }[c]));
 }
 
 function computePriority(count, category) {
@@ -63,7 +65,11 @@ async function attachPhoto(issueKey, photoBase64) {
 
   await api.asApp().requestJira(route`/rest/api/3/issue/${issueKey}/attachments`, {
     method: 'POST',
-    headers: { 'Accept': 'application/json', 'X-Atlassian-Token': 'no-check', 'Content-Type': `multipart/form-data; boundary=${boundary}` },
+    headers: {
+      'Accept': 'application/json',
+      'X-Atlassian-Token': 'no-check',
+      'Content-Type': `multipart/form-data; boundary=${boundary}`
+    },
     body
   });
 }
@@ -74,16 +80,6 @@ async function addInternalComment(issueKey, text) {
     headers: { 'Accept': 'application/json', 'Content-Type': 'application/json' },
     body: JSON.stringify({ body: text, public: false })
   });
-}
-
-async function ensureDemoAsset() {
-  const id = 'projector-204';
-  let asset = await kvs.get(`asset:${id}`);
-  if (!asset) {
-    asset = { id, name: 'Projector Room 204', location: 'Block A, 2nd Floor', category: 'av_equipment', createdAt: new Date().toISOString() };
-    await kvs.set(`asset:${id}`, asset);
-  }
-  return { asset, sig: signAsset(id) };
 }
 
 async function getActiveOpenRecord(openKey) {
@@ -141,15 +137,43 @@ async function collapseIntoOpenTicket(openKey, openRec, assetId, asset, note, re
   return { ok: true, collapsed: true, issueKey: openRec.issueKey, count, priority, status: 'Reported' };
 }
 
-async function createNewTicket(openKey, assetId, asset, note, reporterId, photoBase64) {
+async function resolveTargetDeskAndRequestType() {
+  const cfg = await kvs.get('cfg');
   const sdRes = await api.asApp().requestJira(route`/rest/servicedeskapi/servicedesk`);
   const sdData = await sdRes.json();
-  const desk = (sdData.values || []).find(d => d.projectKey === 'FIX');
-  if (!desk) throw new Error('FIX service desk not found');
+  const desks = sdData.values || [];
+
+  let desk = null;
+  if (cfg?.projectKey) {
+    desk = desks.find(d => d.projectKey === cfg.projectKey);
+  }
+  if (!desk) {
+    desk = desks.find(d => d.projectKey === 'FIX') || desks[0];
+  }
+  if (!desk) {
+    throw new Error('No Jira Service Management project found. Open Fix It Setup in Jira to configure a project.');
+  }
 
   const rtRes = await api.asApp().requestJira(route`/rest/servicedeskapi/servicedesk/${desk.id}/requesttype`);
   const rtData = await rtRes.json();
-  const reqType = (rtData.values || [])[0];
+  const reqTypes = rtData.values || [];
+
+  let reqType = null;
+  if (cfg?.projectKey === desk.projectKey && cfg?.requestTypeId) {
+    reqType = reqTypes.find(r => String(r.id) === String(cfg.requestTypeId));
+  }
+  if (!reqType) {
+    reqType = reqTypes[0];
+  }
+  if (!reqType) {
+    throw new Error(`No request types found for project ${desk.projectKey}.`);
+  }
+
+  return { desk, reqType };
+}
+
+async function createNewTicket(openKey, assetId, asset, note, reporterId, photoBase64) {
+  const { desk, reqType } = await resolveTargetDeskAndRequestType();
 
   const createRes = await api.asApp().requestJira(route`/rest/servicedeskapi/request`, {
     method: 'POST',
@@ -190,28 +214,62 @@ async function createNewTicket(openKey, assetId, asset, note, reporterId, photoB
   return { ok: true, collapsed: false, issueKey: ticket.issueKey, count: 1, priority, status: 'Reported' };
 }
 
+async function renderStickerPage(assetId, sig, asset) {
+  const baseUrl = (await webTrigger.getUrl('fixit-web')).toString();
+  const sep = baseUrl.includes('?') ? '&' : '?';
+  const reportUrl = `${baseUrl}${sep}asset=${encodeURIComponent(assetId)}&sig=${encodeURIComponent(sig)}`;
+
+  const qrSvg = await QRCode.toString(reportUrl, {
+    type: 'svg',
+    width: 200,
+    margin: 1,
+    color: { dark: '#0f172a', light: '#ffffff' }
+  });
+
+  return {
+    statusCode: 200,
+    headers: { 'Content-Type': ['text/html'] },
+    body: `<!doctype html><html><head>
+      <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+      <title>Fix It QR Sticker â€” ${esc(asset.name)}</title>
+      <style>
+        body { font-family: system-ui, sans-serif; background: #f1f5f9; margin: 0; padding: 24px; display: flex; flex-direction: column; align-items: center; }
+        .card { width: 320px; background: #fff; border: 2px solid #0f172a; border-radius: 16px; padding: 20px; text-align: center; }
+        .badge { font-size: 11px; font-weight: 700; letter-spacing: .08em; text-transform: uppercase; color: #475569; }
+        .title { font-size: 20px; font-weight: 800; color: #0f172a; margin: 6px 0 4px; }
+        .loc { font-size: 13px; color: #475569; margin-bottom: 14px; }
+        .qr-wrap { display: flex; justify-content: center; margin: 8px 0 12px; }
+        .cta { font-size: 13px; font-weight: 700; color: #0f172a; }
+        .sub { font-size: 11px; color: #64748b; margin-top: 4px; word-break: break-all; }
+        .actions { margin-top: 16px; display: flex; gap: 10px; }
+        button { padding: 10px 16px; border-radius: 8px; border: none; background: #0f172a; color: #fff; font-weight: 600; cursor: pointer; }
+        @media print {
+          body { background: #fff; padding: 0; }
+          .actions { display: none; }
+          .card { border: 1.5px solid #000; }
+        }
+      </style>
+    </head><body>
+      <div class="card">
+        <div class="badge">Fix It â€¢ Instant Maintenance</div>
+        <div class="title">${esc(asset.name)}</div>
+        <div class="loc">${esc(asset.location)} â€¢ ${esc(asset.category)}</div>
+        <div class="qr-wrap">${qrSvg}</div>
+        <div class="cta">Scan to Report an Issue</div>
+        <div class="sub">Asset ID: ${esc(assetId)}</div>
+      </div>
+      <div class="actions">
+        <button onclick="window.print()">Print Sticker</button>
+      </div>
+    </body></html>`
+  };
+}
+
 export const webHandler = async (req) => {
   const q = req.queryParameters || {};
-  const assetId = Array.isArray(q.asset) ? q.asset[0] : q.asset;
+  const printAssetId = Array.isArray(q.print) ? q.print[0] : q.print;
+  const assetId = printAssetId || (Array.isArray(q.asset) ? q.asset[0] : q.asset);
   const sig = Array.isArray(q.sig) ? q.sig[0] : q.sig;
-  const demo = Array.isArray(q.demo) ? q.demo[0] : q.demo;
-
-  if (demo === '1') {
-    if (!DEMO_ENABLED) {
-      return { statusCode: 403, headers: { 'Content-Type': ['text/html'] }, body: '<h3>Demo seeding is disabled in this environment.</h3>' };
-    }
-    const { asset, sig: demoSig } = await ensureDemoAsset();
-    return {
-      statusCode: 200,
-      headers: { 'Content-Type': ['text/html'] },
-      body: `<!doctype html><html><body style="font-family:sans-serif;padding:24px;max-width:480px">
-        <h2>Fix It — Demo QR Link Ready</h2>
-        <p>Asset: <strong>${esc(asset.name)}</strong> (${esc(asset.location)})</p>
-        <p><a id="qrlink" href="?asset=${encodeURIComponent(asset.id)}&sig=${demoSig}">Open Signed QR Report Page</a></p>
-        <script>document.getElementById('qrlink').href = window.location.pathname + '?asset=${encodeURIComponent(asset.id)}&sig=${demoSig}';</script>
-      </body></html>`
-    };
-  }
 
   if (!verifySig(assetId, sig)) {
     return {
@@ -222,6 +280,11 @@ export const webHandler = async (req) => {
   }
 
   const asset = (await kvs.get(`asset:${assetId}`)) || { id: assetId, name: assetId, location: 'Facility', category: 'general' };
+
+  if (printAssetId) {
+    return await renderStickerPage(assetId, sig, asset);
+  }
+
   const openKey = `open:${assetId}`;
   const claimKey = `claim:${assetId}`;
 
@@ -238,20 +301,17 @@ export const webHandler = async (req) => {
         return { statusCode: 400, headers: { 'Content-Type': ['application/json'] }, body: JSON.stringify({ error: 'Please enter a short note.' }) };
       }
 
-      // Fast-path if ticket already exists
       const existing = await getActiveOpenRecord(openKey);
       if (existing) {
         const resBody = await collapseIntoOpenTicket(openKey, existing, assetId, asset, note, reporterId, payload.photoBase64);
         return { statusCode: 200, headers: { 'Content-Type': ['application/json'] }, body: JSON.stringify(resBody) };
       }
 
-      // Clear stale claim (> 60s old) before atomic claim attempt
       const existingClaim = await kvs.get(claimKey);
       if (existingClaim && existingClaim.at && (Date.now() - existingClaim.at > 60000)) {
         await kvs.delete(claimKey);
       }
 
-      // Atomic lock via FAIL_IF_EXISTS
       let wonLock = false;
       try {
         await kvs.set(claimKey, { at: Date.now() }, { keyPolicy: 'FAIL_IF_EXISTS' });
@@ -262,7 +322,6 @@ export const webHandler = async (req) => {
 
       if (wonLock) {
         try {
-          // Re-check inside lock in case another winner finished just before
           const insideOpen = await getActiveOpenRecord(openKey);
           const resBody = insideOpen
             ? await collapseIntoOpenTicket(openKey, insideOpen, assetId, asset, note, reporterId, payload.photoBase64)
@@ -272,7 +331,6 @@ export const webHandler = async (req) => {
           await kvs.delete(claimKey);
         }
       } else {
-        // Loser: poll openKey up to 3 times (~1s apart) while winner finishes creating the ticket
         for (let attempt = 0; attempt < 3; attempt++) {
           await sleep(1000);
           const winnerOpen = await getActiveOpenRecord(openKey);
@@ -281,14 +339,13 @@ export const webHandler = async (req) => {
             return { statusCode: 200, headers: { 'Content-Type': ['application/json'] }, body: JSON.stringify(resBody) };
           }
         }
-        return { statusCode: 503, headers: { 'Content-Type': ['application/json'] }, body: JSON.stringify({ error: 'Report in progress by another user—please tap Submit again.' }) };
+        return { statusCode: 503, headers: { 'Content-Type': ['application/json'] }, body: JSON.stringify({ error: 'Report in progress by another userâ€”please tap Submit again.' }) };
       }
     } catch (err) {
       return { statusCode: 500, headers: { 'Content-Type': ['application/json'] }, body: JSON.stringify({ error: err.message }) };
     }
   }
 
-  // GET: check live status if an open ticket exists
   let existingStatus = null;
   const openRec = await getActiveOpenRecord(openKey);
   if (openRec) {
@@ -307,9 +364,9 @@ export const webHandler = async (req) => {
 
   const statusBanner = existingStatus ? `
     <div style="background:#fff8e6;border:1px solid #f59e0b;border-radius:10px;padding:14px;margin-bottom:16px">
-      <div style="font-weight:700;color:#92400e">Already reported — ${esc(existingStatus.status)}</div>
+      <div style="font-weight:700;color:#92400e">Already reported â€” ${esc(existingStatus.status)}</div>
       <div style="font-size:14px;color:#78350f;margin-top:4px">
-        Ticket <strong>${esc(existingStatus.issueKey)}</strong> • <strong>${existingStatus.count}</strong> ${existingStatus.count === 1 ? 'person' : 'people'} reported this • Priority: ${esc(existingStatus.priority)}
+        Ticket <strong>${esc(existingStatus.issueKey)}</strong> â€¢ <strong>${existingStatus.count}</strong> ${existingStatus.count === 1 ? 'person' : 'people'} reported this â€¢ Priority: ${esc(existingStatus.priority)}
       </div>
       <div style="font-size:13px;color:#92400e;margin-top:6px">Add a note or photo below to boost priority without creating a duplicate ticket.</div>
     </div>` : '';
@@ -317,10 +374,10 @@ export const webHandler = async (req) => {
   return {
     statusCode: 200,
     headers: { 'Content-Type': ['text/html'] },
-    body: `<!doctype html><html><head><meta name="viewport" content="width=device-width,initial-scale=1"></head>
+    body: `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"></head>
     <body style="font-family:system-ui,sans-serif;background:#f8fafc;margin:0;padding:16px">
       <div style="max-width:440px;margin:0 auto;background:#fff;border-radius:14px;padding:20px;box-shadow:0 2px 10px rgba(0,0,0,0.06)">
-        <div style="font-size:12px;text-transform:uppercase;letter-spacing:.05em;color:#64748b">Fix It • ${esc(asset.category)}</div>
+        <div style="font-size:12px;text-transform:uppercase;letter-spacing:.05em;color:#64748b">Fix It â€¢ ${esc(asset.category)}</div>
         <h2 style="margin:4px 0 2px">${esc(asset.name)}</h2>
         <div style="color:#475569;font-size:14px;margin-bottom:16px">${esc(asset.location)}</div>
         ${statusBanner}
@@ -373,7 +430,7 @@ export const webHandler = async (req) => {
             if (!r.ok) throw new Error(data.error || 'Failed');
             resBox.innerHTML = '<div style="background:#ecfdf5;border:1px solid #10b981;border-radius:10px;padding:14px;color:#065f46">' +
               '<strong>' + (data.collapsed ? 'Added to existing ticket!' : 'Report submitted!') + '</strong><br/>' +
-              'Ticket: <strong>' + data.issueKey + '</strong> • Reporters: <strong>' + data.count + '</strong> • Priority: <strong>' + data.priority + '</strong>' +
+              'Ticket: <strong>' + data.issueKey + '</strong> â€¢ Reporters: <strong>' + data.count + '</strong> â€¢ Priority: <strong>' + data.priority + '</strong>' +
               '</div>';
             btn.textContent = 'Submitted';
           } catch (err) {
@@ -397,3 +454,4 @@ export const getTicketAction = async ({ issueKey }) => {
     priority: data.fields.priority?.name
   };
 };
+
