@@ -709,6 +709,7 @@ async function renderStatusPage(assetId, sig, asset, openRec) {
           <ol class="stepper" aria-label="Repair progress">
             ${stepHtml}
           </ol>
+          <a class="btn-secondary" target="_blank" rel="noopener" href="https://wa.me/?text=${encodeURIComponent(`Fix It status for ${asset.name} (${issueKey}): ${st.label} — ${reportUrl}`)}">Share status on WhatsApp</a>
           <a class="btn-primary" href="${esc(reportUrl)}">Back to Report Form</a>
         </section>
       </main>
@@ -847,6 +848,7 @@ async function renderStickerPage(assetId, sig, asset) {
       <main class="sticker">
         <h1 class="asset-name">${esc(asset.name)}</h1>
         <div class="cta">Scan to report a problem</div>
+        <div class="cta-hi">समस्या की शिकायत करने के लिए स्कैन करें</div>
         <div class="qr-quiet" aria-label="QR code to report a problem">${qrSvg}</div>
         <div class="powered">Powered by Fix It</div>
       </main>
