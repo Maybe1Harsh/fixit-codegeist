@@ -31,12 +31,33 @@ function computePriority(count, category) {
   return { priority: levels[idx], isSafety };
 }
 
-function friendlyStatus(jiraStatus) {
+function friendlyStatus(jiraStatus, updatedAt = null) {
   const s = (jiraStatus || '').toLowerCase();
-  if (s.includes('done') || s.includes('resolved') || s.includes('closed')) return { label: 'Fixed', closed: true };
-  if (s.includes('progress')) return { label: 'In progress', closed: false };
-  if (s.includes('assigned') || s.includes('pending')) return { label: 'Technician assigned', closed: false };
-  return { label: 'Reported', closed: false };
+  let stepIndex = 0;
+  let label = 'Reported';
+  let closed = false;
+
+  if (s.includes('done') || s.includes('resolved') || s.includes('closed')) {
+    stepIndex = 3;
+    label = 'Fixed';
+    closed = true;
+  } else if (s.includes('progress')) {
+    stepIndex = 2;
+    label = 'In progress';
+  } else if (s.includes('assigned') || s.includes('pending')) {
+    stepIndex = 1;
+    label = 'Assigned';
+  }
+
+  let delayed = false;
+  if (!closed && updatedAt) {
+    const ageMs = Date.now() - new Date(updatedAt).getTime();
+    if (!Number.isNaN(ageMs) && ageMs > 24 * 60 * 60 * 1000) {
+      delayed = true;
+    }
+  }
+
+  return { label, closed, stepIndex, delayed };
 }
 
 const sleep = (ms) => new Promise(r => setTimeout(r, ms));
@@ -85,13 +106,13 @@ async function addInternalComment(issueKey, text) {
 async function getActiveOpenRecord(openKey) {
   const openRec = await kvs.get(openKey);
   if (!openRec || !openRec.issueKey) return null;
-  const chk = await api.asApp().requestJira(route`/rest/api/3/issue/${openRec.issueKey}?fields=status,priority`);
+  const chk = await api.asApp().requestJira(route`/rest/api/3/issue/${openRec.issueKey}?fields=status,priority,updated`);
   if (!chk.ok) {
     await kvs.delete(openKey);
     return null;
   }
   const chkData = await chk.json();
-  const st = friendlyStatus(chkData.fields?.status?.name);
+  const st = friendlyStatus(chkData.fields?.status?.name, chkData.fields?.updated);
   if (st.closed) {
     await kvs.delete(openKey);
     return null;
@@ -101,7 +122,8 @@ async function getActiveOpenRecord(openKey) {
 
 async function collapseIntoOpenTicket(openKey, openRec, assetId, asset, note, reporterId, photoBase64) {
   const reporters = Array.isArray(openRec.reporterIds) ? openRec.reporterIds : [];
-  if (!reporters.includes(reporterId)) reporters.push(reporterId);
+  const alreadyKnownReporter = reporters.includes(reporterId);
+  if (!alreadyKnownReporter) reporters.push(reporterId);
   const count = reporters.length;
 
   const { priority, isSafety } = computePriority(count, asset.category);
@@ -129,12 +151,23 @@ async function collapseIntoOpenTicket(openKey, openRec, assetId, asset, note, re
     await addInternalComment(openRec.issueKey, reason);
   }
 
+  const updatedAt = new Date().toISOString();
   openRec.reporterIds = reporters;
   openRec.count = count;
   openRec.priority = priority;
+  openRec.updatedAt = updatedAt;
   await kvs.set(openKey, openRec);
 
-  return { ok: true, collapsed: true, issueKey: openRec.issueKey, count, priority, status: 'Reported' };
+  return {
+    ok: true,
+    collapsed: true,
+    issueKey: openRec.issueKey,
+    count,
+    otherReportersCount: Math.max(1, count - 1),
+    priority,
+    status: 'Reported',
+    updatedAt
+  };
 }
 
 async function resolveTargetDeskAndRequestType() {
@@ -175,31 +208,71 @@ async function resolveTargetDeskAndRequestType() {
 async function createNewTicket(openKey, assetId, asset, note, reporterId, photoBase64) {
   const { desk, reqType } = await resolveTargetDeskAndRequestType();
 
+  // Check which portal fields this JSM Request Type actually accepts
+  const fieldsRes = await api.asApp().requestJira(
+    route`/rest/servicedeskapi/servicedesk/${desk.id}/requesttype/${reqType.id}/field`
+  );
+  const allowedFieldIds = new Set(['summary']);
+  if (fieldsRes.ok) {
+    const fieldsData = await fieldsRes.json();
+    for (const f of fieldsData.requestTypeFields || []) {
+      if (f.fieldId) allowedFieldIds.add(f.fieldId);
+    }
+  }
+
+  const detailsText = [
+    `Asset: ${asset.name} (${assetId})`,
+    `Location: ${asset.location}`,
+    `Category: ${asset.category}`,
+    `Reported note: ${note}`
+  ].join('\n');
+
+  const requestFieldValues = {
+    summary: `[${asset.name}] ${note}`
+  };
+  if (allowedFieldIds.has('description')) {
+    requestFieldValues.description = detailsText;
+  }
+
   const createRes = await api.asApp().requestJira(route`/rest/servicedeskapi/request`, {
     method: 'POST',
     headers: { 'Accept': 'application/json', 'Content-Type': 'application/json' },
     body: JSON.stringify({
       serviceDeskId: desk.id,
       requestTypeId: reqType.id,
-      requestFieldValues: {
-        summary: `[${asset.name}] ${note}`,
-        description: `Asset: ${asset.name}\nLocation: ${asset.location}\nCategory: ${asset.category}\nReported note: ${note}`
-      }
+      requestFieldValues
     })
   });
   const ticket = await createRes.json();
-  if (!createRes.ok) throw new Error(ticket.errorMessage || 'Failed to create JSM request');
+  if (!createRes.ok) {
+    const detail = ticket.errorMessage || (ticket.errors && Object.values(ticket.errors).join('; ')) || 'Failed to create JSM request';
+    throw new Error(detail);
+  }
 
   const { priority, isSafety } = computePriority(1, asset.category);
+  const issueFields = {
+    priority: { name: priority },
+    labels: ['fixit', `asset-${assetId}`, `cat-${asset.category}`]
+  };
+
+  // If the JSM portal form hid 'description', set it directly via the Jira Issue API
+  if (!allowedFieldIds.has('description')) {
+    issueFields.description = {
+      type: 'doc',
+      version: 1,
+      content: [
+        {
+          type: 'paragraph',
+          content: [{ type: 'text', text: detailsText }]
+        }
+      ]
+    };
+  }
+
   await api.asApp().requestJira(route`/rest/api/3/issue/${ticket.issueKey}`, {
     method: 'PUT',
     headers: { 'Accept': 'application/json', 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      fields: {
-        priority: { name: priority },
-        labels: ['fixit', `asset-${assetId}`, `cat-${asset.category}`]
-      }
-    })
+    body: JSON.stringify({ fields: issueFields })
   });
 
   if (isSafety) {
@@ -208,10 +281,450 @@ async function createNewTicket(openKey, assetId, asset, note, reporterId, photoB
 
   await attachPhoto(ticket.issueKey, photoBase64);
 
-  const newRec = { issueKey: ticket.issueKey, reporterIds: [reporterId], count: 1, priority, createdAt: new Date().toISOString() };
+  const nowIso = new Date().toISOString();
+  const newRec = {
+    issueKey: ticket.issueKey,
+    reporterIds: [reporterId],
+    count: 1,
+    priority,
+    createdAt: nowIso,
+    updatedAt: nowIso
+  };
   await kvs.set(openKey, newRec);
 
-  return { ok: true, collapsed: false, issueKey: ticket.issueKey, count: 1, priority, status: 'Reported' };
+  return {
+    ok: true,
+    collapsed: false,
+    issueKey: ticket.issueKey,
+    count: 1,
+    otherReportersCount: 0,
+    priority,
+    status: 'Reported',
+    updatedAt: nowIso
+  };
+}
+
+function baseStyles() {
+  return `
+    :root {
+      --bg: #F7F8FA;
+      --surface: #FFFFFF;
+      --surface-subtle: #F1F2F4;
+      --text: #172B4D;
+      --text-muted: #44546F;
+      --border: #DCDFE4;
+      --primary: #0C66E4;
+      --primary-hover: #0055CC;
+      --primary-pressed: #09326C;
+      --on-primary: #FFFFFF;
+      --success: #1F845A;
+      --success-bg: #DCFFF1;
+      --warning: #B65C02;
+      --warning-bg: #FFF7E6;
+      --danger: #C9372C;
+      --danger-bg: #FFECEB;
+      --shadow: 0 4px 16px rgba(9, 30, 66, 0.08);
+    }
+    @media (prefers-color-scheme: dark) {
+      :root {
+        --bg: #101214;
+        --surface: #161A1D;
+        --surface-subtle: #1D2125;
+        --text: #E2E8F0;
+        --text-muted: #9FADBC;
+        --border: #2C333A;
+        --primary: #579DFF;
+        --primary-hover: #85B8FF;
+        --primary-pressed: #388BFF;
+        --on-primary: #091E42;
+        --success: #4BCE97;
+        --success-bg: #164B35;
+        --warning: #F5CD47;
+        --warning-bg: #4A3600;
+        --danger: #F87168;
+        --danger-bg: #5D1F1A;
+        --shadow: 0 6px 20px rgba(0, 0, 0, 0.45);
+      }
+    }
+    * { box-sizing: border-box; }
+    html { font-size: 16px; -webkit-text-size-adjust: 100%; }
+    body {
+      margin: 0;
+      padding: 16px;
+      min-height: 100vh;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Oxygen, Ubuntu, Cantarell, "Fira Sans", "Droid Sans", "Helvetica Neue", sans-serif;
+      font-size: 16px;
+      line-height: 1.5;
+      color: var(--text);
+      background: var(--bg);
+      display: flex;
+      justify-content: center;
+      align-items: flex-start;
+    }
+    .shell {
+      width: 100%;
+      max-width: 480px;
+      margin: 8px auto 24px;
+    }
+    .card {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 24px;
+      box-shadow: var(--shadow);
+    }
+    .eyebrow {
+      font-size: 12px;
+      font-weight: 700;
+      letter-spacing: 0.06em;
+      text-transform: uppercase;
+      color: var(--text-muted);
+      margin-bottom: 8px;
+    }
+    h1 {
+      margin: 0 0 8px;
+      font-size: 24px;
+      line-height: 1.25;
+      font-weight: 700;
+      color: var(--text);
+    }
+    .meta {
+      font-size: 16px;
+      color: var(--text-muted);
+      margin: 0 0 24px;
+    }
+    .field { margin-bottom: 16px; }
+    label {
+      display: block;
+      font-size: 16px;
+      font-weight: 600;
+      margin-bottom: 8px;
+      color: var(--text);
+    }
+    input[type="text"] {
+      width: 100%;
+      min-height: 48px;
+      padding: 12px 16px;
+      font-size: 16px;
+      line-height: 1.4;
+      color: var(--text);
+      background: var(--surface);
+      border: 1.5px solid var(--border);
+      border-radius: 8px;
+      transition: border-color 0.15s ease, box-shadow 0.15s ease;
+    }
+    input[type="text"]:focus,
+    button:focus-visible,
+    a:focus-visible {
+      outline: 3px solid var(--primary);
+      outline-offset: 2px;
+    }
+    .chips {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
+      margin-top: 8px;
+    }
+    .chip {
+      min-height: 48px;
+      padding: 8px 16px;
+      font-size: 16px;
+      font-weight: 500;
+      color: var(--text);
+      background: var(--surface-subtle);
+      border: 1px solid var(--border);
+      border-radius: 999px;
+      cursor: pointer;
+      transition: background-color 0.15s ease, border-color 0.15s ease, transform 0.08s ease;
+    }
+    .chip:hover { border-color: var(--primary); }
+    .chip:active, .chip[aria-pressed="true"] {
+      background: var(--primary);
+      border-color: var(--primary);
+      color: var(--on-primary);
+      transform: scale(0.98);
+    }
+    .sr-file {
+      position: absolute;
+      width: 1px;
+      height: 1px;
+      opacity: 0;
+      overflow: hidden;
+      pointer-events: none;
+    }
+    .camera-btn {
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      gap: 8px;
+      width: 100%;
+      min-height: 48px;
+      padding: 12px 16px;
+      font-size: 16px;
+      font-weight: 600;
+      color: var(--text);
+      background: var(--surface-subtle);
+      border: 1.5px dashed var(--border);
+      border-radius: 8px;
+      cursor: pointer;
+      transition: border-color 0.15s ease, transform 0.08s ease;
+    }
+    .camera-btn:hover { border-color: var(--primary); }
+    .camera-btn:active { transform: scale(0.99); }
+    .thumb-wrap {
+      margin-top: 16px;
+      display: none;
+      align-items: center;
+      gap: 16px;
+      padding: 8px;
+      border-radius: 8px;
+      background: var(--surface-subtle);
+      border: 1px solid var(--border);
+    }
+    .thumb-wrap.visible { display: flex; }
+    .thumb-img {
+      width: 64px;
+      height: 64px;
+      object-fit: cover;
+      border-radius: 8px;
+      flex-shrink: 0;
+    }
+    .thumb-meta { font-size: 16px; color: var(--text-muted); flex: 1; }
+    .clear-photo {
+      min-height: 48px;
+      padding: 8px 16px;
+      font-size: 16px;
+      font-weight: 600;
+      color: var(--danger);
+      background: transparent;
+      border: 1px solid var(--danger);
+      border-radius: 8px;
+      cursor: pointer;
+    }
+    .btn-primary, .btn-secondary {
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      gap: 8px;
+      width: 100%;
+      min-height: 48px;
+      padding: 12px 16px;
+      font-size: 16px;
+      font-weight: 600;
+      border-radius: 8px;
+      text-decoration: none;
+      cursor: pointer;
+      transition: background-color 0.15s ease, transform 0.08s ease;
+    }
+    .btn-primary {
+      background: var(--primary);
+      color: var(--on-primary);
+      border: none;
+    }
+    .btn-primary:hover:not(:disabled) { background: var(--primary-hover); }
+    .btn-primary:active:not(:disabled) { background: var(--primary-pressed); transform: scale(0.99); }
+    .btn-primary:disabled { opacity: 0.65; cursor: not-allowed; }
+    .btn-secondary {
+      margin-top: 16px;
+      background: var(--surface-subtle);
+      color: var(--text);
+      border: 1px solid var(--border);
+    }
+    .err-msg {
+      margin-top: 8px;
+      padding: 12px 16px;
+      border-radius: 8px;
+      background: var(--danger-bg);
+      color: var(--danger);
+      font-size: 16px;
+      font-weight: 500;
+    }
+    .banner-warn {
+      padding: 16px;
+      border-radius: 8px;
+      background: var(--warning-bg);
+      color: var(--warning);
+      border: 1px solid var(--warning);
+      margin-bottom: 24px;
+    }
+    .banner-warn strong { display: block; font-size: 16px; margin-bottom: 4px; }
+    .badge-delayed {
+      display: inline-block;
+      margin-top: 8px;
+      padding: 4px 16px;
+      border-radius: 999px;
+      background: var(--warning-bg);
+      color: var(--warning);
+      border: 1px solid var(--warning);
+      font-size: 16px;
+      font-weight: 700;
+    }
+    .status-chip {
+      display: inline-block;
+      padding: 4px 16px;
+      border-radius: 999px;
+      font-size: 16px;
+      font-weight: 600;
+      background: var(--success-bg);
+      color: var(--success);
+    }
+    .check-circle {
+      width: 56px;
+      height: 56px;
+      border-radius: 999px;
+      background: var(--success-bg);
+      color: var(--success);
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      margin-bottom: 16px;
+    }
+    .key-box {
+      padding: 16px;
+      border-radius: 8px;
+      background: var(--surface-subtle);
+      border: 1px solid var(--border);
+      margin: 16px 0;
+    }
+    .key-val { font-size: 24px; font-weight: 700; line-height: 1.25; }
+    .stepper {
+      list-style: none;
+      margin: 16px 0 24px;
+      padding: 0;
+      display: grid;
+      gap: 8px;
+    }
+    .step-item {
+      display: flex;
+      align-items: center;
+      gap: 16px;
+      min-height: 48px;
+      padding: 8px 16px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: var(--surface-subtle);
+      font-size: 16px;
+      font-weight: 500;
+    }
+    .step-item.done {
+      border-color: var(--success);
+      background: var(--success-bg);
+      color: var(--success);
+      font-weight: 600;
+    }
+    .step-item.active {
+      border-color: var(--primary);
+      font-weight: 700;
+    }
+    .spinner {
+      width: 18px;
+      height: 18px;
+      border: 2.5px solid currentColor;
+      border-right-color: transparent;
+      border-radius: 50%;
+      animation: spin 0.75s linear infinite;
+    }
+    @keyframes spin { to { transform: rotate(360deg); } }
+    @media (prefers-reduced-motion: reduce) {
+      *, *::before, *::after {
+        animation-duration: 0.01ms !important;
+        animation-iteration-count: 1 !important;
+        transition-duration: 0.01ms !important;
+      }
+    }
+  `;
+}
+
+function renderErrorPage({ statusCode, title, message, nextStep }) {
+  return {
+    statusCode,
+    headers: { 'Content-Type': ['text/html; charset=utf-8'] },
+    body: `<!doctype html><html lang="en"><head>
+      <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+      <title>${esc(title)} — Fix It</title>
+      <style>${baseStyles()}</style>
+    </head><body>
+      <main class="shell">
+        <section class="card" role="alert" aria-live="assertive">
+          <div class="eyebrow">Fix It</div>
+          <h1>${esc(title)}</h1>
+          <p class="meta">${esc(message)}</p>
+          <div class="key-box">
+            <strong>Next step</strong>
+            <div>${esc(nextStep)}</div>
+          </div>
+        </section>
+      </main>
+    </body></html>`
+  };
+}
+
+async function renderStatusPage(assetId, sig, asset, openRec) {
+  const baseUrl = (await webTrigger.getUrl('fixit-web')).toString();
+  const sep = baseUrl.includes('?') ? '&' : '?';
+  const reportUrl = `${baseUrl}${sep}asset=${encodeURIComponent(assetId)}&sig=${encodeURIComponent(sig)}`;
+
+  let issueKey = openRec?.issueKey || 'Pending';
+  let rawStatus = 'Reported';
+  let jiraUpdated = openRec?.updatedAt || openRec?.createdAt || null;
+  let reporterCount = openRec?.count || 1;
+
+  if (openRec?.issueKey) {
+    const chk = await api.asApp().requestJira(route`/rest/api/3/issue/${openRec.issueKey}?fields=status,updated`);
+    if (chk.ok) {
+      const chkData = await chk.json();
+      rawStatus = chkData.fields?.status?.name || rawStatus;
+      jiraUpdated = chkData.fields?.updated || jiraUpdated;
+    }
+  }
+
+  const st = friendlyStatus(rawStatus, jiraUpdated);
+  const steps = ['Reported', 'Assigned', 'In progress', 'Fixed'];
+  const stepHtml = steps.map((label, idx) => {
+    const cls = idx < st.stepIndex ? 'step-item done' : idx === st.stepIndex ? 'step-item active' : 'step-item';
+    const prefix = idx < st.stepIndex ? '✓ ' : idx === st.stepIndex ? '● ' : '○ ';
+    return `<li class="${cls}">${prefix}${esc(label)}</li>`;
+  }).join('');
+
+  return {
+    statusCode: 200,
+    headers: { 'Content-Type': ['text/html; charset=utf-8'] },
+    body: `<!doctype html><html lang="en"><head>
+      <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+      <title>Status — ${esc(asset.name)}</title>
+      <style>${baseStyles()}</style>
+    </head><body>
+      <main class="shell">
+        <section class="card" aria-live="polite">
+          <div class="eyebrow">Fix It • ${esc(asset.category)}</div>
+          <h1>${esc(asset.name)}</h1>
+          <p class="meta">${esc(asset.location)}</p>
+          <span class="status-chip">${esc(st.label)}</span>
+          ${st.delayed ? '<div><span class="badge-delayed">Delayed</span></div>' : ''}
+          <div class="key-box">
+            <div>Ticket: <strong>${esc(issueKey)}</strong></div>
+            <div>Reporters: <strong>${reporterCount}</strong></div>
+            <div>Last updated: <strong id="updated-time">${esc(jiraUpdated || 'Just now')}</strong></div>
+          </div>
+          <ol class="stepper" aria-label="Repair progress">
+            ${stepHtml}
+          </ol>
+          <a class="btn-primary" href="${esc(reportUrl)}">Back to Report Form</a>
+        </section>
+      </main>
+      <script>
+        (function () {
+          const el = document.getElementById('updated-time');
+          if (!el) return;
+          const raw = el.textContent.trim();
+          const d = new Date(raw);
+          if (!Number.isNaN(d.getTime())) {
+            el.textContent = d.toLocaleString();
+          }
+        })();
+      </script>
+    </body></html>`
+  };
 }
 
 async function renderStickerPage(assetId, sig, asset) {
@@ -221,45 +734,124 @@ async function renderStickerPage(assetId, sig, asset) {
 
   const qrSvg = await QRCode.toString(reportUrl, {
     type: 'svg',
-    width: 200,
-    margin: 1,
-    color: { dark: '#0f172a', light: '#ffffff' }
+    width: 220,
+    margin: 2,
+    errorCorrectionLevel: 'M',
+    color: { dark: '#000000', light: '#FFFFFF' }
   });
 
   return {
     statusCode: 200,
-    headers: { 'Content-Type': ['text/html'] },
-    body: `<!doctype html><html><head>
+    headers: { 'Content-Type': ['text/html; charset=utf-8'] },
+    body: `<!doctype html><html lang="en"><head>
       <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
       <title>Fix It QR Sticker — ${esc(asset.name)}</title>
       <style>
-        body { font-family: system-ui, sans-serif; background: #f1f5f9; margin: 0; padding: 24px; display: flex; flex-direction: column; align-items: center; }
-        .card { width: 320px; background: #fff; border: 2px solid #0f172a; border-radius: 16px; padding: 20px; text-align: center; }
-        .badge { font-size: 11px; font-weight: 700; letter-spacing: .08em; text-transform: uppercase; color: #475569; }
-        .title { font-size: 20px; font-weight: 800; color: #0f172a; margin: 6px 0 4px; }
-        .loc { font-size: 13px; color: #475569; margin-bottom: 14px; }
-        .qr-wrap { display: flex; justify-content: center; margin: 8px 0 12px; }
-        .cta { font-size: 13px; font-weight: 700; color: #0f172a; }
-        .sub { font-size: 11px; color: #64748b; margin-top: 4px; word-break: break-all; }
-        .actions { margin-top: 16px; display: flex; gap: 10px; }
-        button { padding: 10px 16px; border-radius: 8px; border: none; background: #0f172a; color: #fff; font-weight: 600; cursor: pointer; }
+        * { box-sizing: border-box; }
+        body {
+          margin: 0;
+          padding: 16px;
+          background: #FFFFFF;
+          color: #000000;
+          font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+          display: flex;
+          flex-direction: column;
+          align-items: center;
+        }
+        .sticker {
+          width: 100%;
+          max-width: 480px;
+          background: #FFFFFF;
+          color: #000000;
+          border: 2px solid #000000;
+          border-radius: 12px;
+          padding: 24px;
+          text-align: center;
+        }
+        .asset-name {
+          font-size: 26px;
+          line-height: 1.2;
+          font-weight: 800;
+          color: #000000;
+          margin: 0 0 8px;
+        }
+        .cta {
+          font-size: 18px;
+          font-weight: 700;
+          color: #000000;
+          margin: 8px 0 16px;
+        }
+        .qr-quiet {
+          display: inline-flex;
+          align-items: center;
+          justify-content: center;
+          padding: 12px;
+          background: #FFFFFF;
+        }
+        .qr-quiet svg {
+          width: 5cm;
+          height: 5cm;
+          min-width: 170px;
+          min-height: 170px;
+          display: block;
+        }
+        .powered {
+          margin-top: 16px;
+          font-size: 14px;
+          font-weight: 600;
+          color: #000000;
+        }
+        .actions {
+          margin-top: 16px;
+          width: 100%;
+          max-width: 480px;
+        }
+        .print-btn {
+          width: 100%;
+          min-height: 48px;
+          padding: 12px 16px;
+          font-size: 16px;
+          font-weight: 700;
+          background: #000000;
+          color: #FFFFFF;
+          border: 2px solid #000000;
+          border-radius: 8px;
+          cursor: pointer;
+        }
+        @page {
+          size: A6 portrait;
+          margin: 4mm;
+        }
         @media print {
-          body { background: #fff; padding: 0; }
-          .actions { display: none; }
-          .card { border: 1.5px solid #000; }
+          body {
+            padding: 0;
+            background: #FFFFFF;
+          }
+          .actions {
+            display: none;
+          }
+          .sticker {
+            width: 100%;
+            max-width: none;
+            border: 1.5pt solid #000000;
+            border-radius: 6pt;
+            padding: 6mm;
+          }
+          .qr-quiet svg {
+            width: 4.8cm;
+            height: 4.8cm;
+          }
         }
       </style>
     </head><body>
-      <div class="card">
-        <div class="badge">Fix It • Instant Maintenance</div>
-        <div class="title">${esc(asset.name)}</div>
-        <div class="loc">${esc(asset.location)} • ${esc(asset.category)}</div>
-        <div class="qr-wrap">${qrSvg}</div>
-        <div class="cta">Scan to Report an Issue</div>
-        <div class="sub">Asset ID: ${esc(assetId)}</div>
-      </div>
+      <main class="sticker">
+        <h1 class="asset-name">${esc(asset.name)}</h1>
+        <div class="cta">Scan to report a problem</div>
+        <div class="qr-quiet" aria-label="QR code to report a problem">${qrSvg}</div>
+        <div class="powered">Powered by Fix It</div>
+      </main>
       <div class="actions">
-        <button onclick="window.print()">Print Sticker</button>
+        <button type="button" class="print-btn" onclick="window.print()">Print Sticker</button>
       </div>
     </body></html>`
   };
@@ -268,15 +860,17 @@ async function renderStickerPage(assetId, sig, asset) {
 export const webHandler = async (req) => {
   const q = req.queryParameters || {};
   const printAssetId = Array.isArray(q.print) ? q.print[0] : q.print;
+  const viewMode = Array.isArray(q.view) ? q.view[0] : q.view;
   const assetId = printAssetId || (Array.isArray(q.asset) ? q.asset[0] : q.asset);
   const sig = Array.isArray(q.sig) ? q.sig[0] : q.sig;
 
   if (!verifySig(assetId, sig)) {
-    return {
+    return renderErrorPage({
       statusCode: 403,
-      headers: { 'Content-Type': ['text/html'] },
-      body: `<!doctype html><html><body style="font-family:sans-serif;padding:24px"><h3>Invalid or unsigned QR code</h3><p>Please scan an official Fix It sticker.</p></body></html>`
-    };
+      title: 'Invalid QR code',
+      message: 'This QR code link is missing or does not match a valid Fix It asset signature.',
+      nextStep: 'Scan the official Fix It sticker placed directly on the equipment or ask facilities for a fresh sticker.'
+    });
   }
 
   const asset = (await kvs.get(`asset:${assetId}`)) || { id: assetId, name: assetId, location: 'Facility', category: 'general' };
@@ -288,23 +882,39 @@ export const webHandler = async (req) => {
   const openKey = `open:${assetId}`;
   const claimKey = `claim:${assetId}`;
 
+  if (viewMode === 'status') {
+    const activeOpen = await getActiveOpenRecord(openKey);
+    return await renderStatusPage(assetId, sig, asset, activeOpen);
+  }
+
   if (req.method === 'POST') {
     try {
       if (!(await checkRateLimit(assetId))) {
-        return { statusCode: 429, headers: { 'Content-Type': ['application/json'] }, body: JSON.stringify({ error: 'Too many reports. Please wait a minute.' }) };
+        return {
+          statusCode: 429,
+          headers: { 'Content-Type': ['application/json; charset=utf-8'] },
+          body: JSON.stringify({
+            error: 'Too many reports submitted for this item. Please wait 1 minute and try again.',
+            nextStep: 'Wait 60 seconds, then tap Submit report once more.'
+          })
+        };
       }
 
       const payload = JSON.parse(req.body || '{}');
       const note = String(payload.note || '').trim().slice(0, 300);
       const reporterId = String(payload.reporterId || 'anon').slice(0, 64);
       if (!note) {
-        return { statusCode: 400, headers: { 'Content-Type': ['application/json'] }, body: JSON.stringify({ error: 'Please enter a short note.' }) };
+        return {
+          statusCode: 400,
+          headers: { 'Content-Type': ['application/json; charset=utf-8'] },
+          body: JSON.stringify({ error: 'Please enter or select what is wrong before submitting.' })
+        };
       }
 
       const existing = await getActiveOpenRecord(openKey);
       if (existing) {
         const resBody = await collapseIntoOpenTicket(openKey, existing, assetId, asset, note, reporterId, payload.photoBase64);
-        return { statusCode: 200, headers: { 'Content-Type': ['application/json'] }, body: JSON.stringify(resBody) };
+        return { statusCode: 200, headers: { 'Content-Type': ['application/json; charset=utf-8'] }, body: JSON.stringify(resBody) };
       }
 
       const existingClaim = await kvs.get(claimKey);
@@ -326,7 +936,7 @@ export const webHandler = async (req) => {
           const resBody = insideOpen
             ? await collapseIntoOpenTicket(openKey, insideOpen, assetId, asset, note, reporterId, payload.photoBase64)
             : await createNewTicket(openKey, assetId, asset, note, reporterId, payload.photoBase64);
-          return { statusCode: 200, headers: { 'Content-Type': ['application/json'] }, body: JSON.stringify(resBody) };
+          return { statusCode: 200, headers: { 'Content-Type': ['application/json; charset=utf-8'] }, body: JSON.stringify(resBody) };
         } finally {
           await kvs.delete(claimKey);
         }
@@ -336,13 +946,13 @@ export const webHandler = async (req) => {
           const winnerOpen = await getActiveOpenRecord(openKey);
           if (winnerOpen) {
             const resBody = await collapseIntoOpenTicket(openKey, winnerOpen, assetId, asset, note, reporterId, payload.photoBase64);
-            return { statusCode: 200, headers: { 'Content-Type': ['application/json'] }, body: JSON.stringify(resBody) };
+            return { statusCode: 200, headers: { 'Content-Type': ['application/json; charset=utf-8'] }, body: JSON.stringify(resBody) };
           }
         }
-        return { statusCode: 503, headers: { 'Content-Type': ['application/json'] }, body: JSON.stringify({ error: 'Report in progress by another user—please tap Submit again.' }) };
+        return { statusCode: 503, headers: { 'Content-Type': ['application/json; charset=utf-8'] }, body: JSON.stringify({ error: 'Report in progress by another user—please tap Submit again.' }) };
       }
     } catch (err) {
-      return { statusCode: 500, headers: { 'Content-Type': ['application/json'] }, body: JSON.stringify({ error: err.message }) };
+      return { statusCode: 500, headers: { 'Content-Type': ['application/json; charset=utf-8'] }, body: JSON.stringify({ error: err.message }) };
     }
   }
 
@@ -362,42 +972,155 @@ export const webHandler = async (req) => {
     }
   }
 
+  const baseUrl = (await webTrigger.getUrl('fixit-web')).toString();
+  const sep = baseUrl.includes('?') ? '&' : '?';
+  const statusUrl = `${baseUrl}${sep}asset=${encodeURIComponent(assetId)}&sig=${encodeURIComponent(sig)}&view=status`;
+
   const statusBanner = existingStatus ? `
-    <div style="background:#fff8e6;border:1px solid #f59e0b;border-radius:10px;padding:14px;margin-bottom:16px">
-      <div style="font-weight:700;color:#92400e">Already reported — ${esc(existingStatus.status)}</div>
-      <div style="font-size:14px;color:#78350f;margin-top:4px">
-        Ticket <strong>${esc(existingStatus.issueKey)}</strong> • <strong>${existingStatus.count}</strong> ${existingStatus.count === 1 ? 'person' : 'people'} reported this • Priority: ${esc(existingStatus.priority)}
-      </div>
-      <div style="font-size:13px;color:#92400e;margin-top:6px">Add a note or photo below to boost priority without creating a duplicate ticket.</div>
+    <div class="banner-warn" role="status" aria-live="polite">
+      <strong>Already reported — ${esc(existingStatus.status)}</strong>
+      <div>Ticket <strong>${esc(existingStatus.issueKey)}</strong> • <strong>${existingStatus.count}</strong> ${existingStatus.count === 1 ? 'person' : 'people'} reported this • Priority: ${esc(existingStatus.priority)}</div>
+      <div style="margin-top:8px">Add a note or photo below to boost priority without creating a duplicate ticket.</div>
     </div>` : '';
+
+  const quickPicks = ['Not working', 'Broken', 'Leaking', 'Noisy', 'Other'];
+  const chipsHtml = quickPicks.map(label =>
+    `<button type="button" class="chip" data-chip="${esc(label)}" aria-pressed="false">${esc(label)}</button>`
+  ).join('');
 
   return {
     statusCode: 200,
-    headers: { 'Content-Type': ['text/html'] },
-    body: `<!doctype html><html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"></head>
-    <body style="font-family:system-ui,sans-serif;background:#f8fafc;margin:0;padding:16px">
-      <div style="max-width:440px;margin:0 auto;background:#fff;border-radius:14px;padding:20px;box-shadow:0 2px 10px rgba(0,0,0,0.06)">
-        <div style="font-size:12px;text-transform:uppercase;letter-spacing:.05em;color:#64748b">Fix It • ${esc(asset.category)}</div>
-        <h2 style="margin:4px 0 2px">${esc(asset.name)}</h2>
-        <div style="color:#475569;font-size:14px;margin-bottom:16px">${esc(asset.location)}</div>
-        ${statusBanner}
-        <form id="f" onsubmit="submitReport(event)">
-          <label style="display:block;font-weight:600;margin-bottom:6px">What is wrong?</label>
-          <input id="note" required maxlength="300" placeholder="e.g., No HDMI signal or flickering" style="width:100%;box-sizing:border-box;padding:12px;border:1px solid #cbd5e1;border-radius:8px;font-size:16px;margin-bottom:12px" />
-          <label style="display:block;font-weight:600;margin-bottom:6px">Photo (optional)</label>
-          <input id="photo" type="file" accept="image/*" style="margin-bottom:16px" />
-          <button id="btn" type="submit" style="width:100%;padding:14px;background:#0f172a;color:#fff;border:none;border-radius:8px;font-size:16px;font-weight:600;cursor:pointer">
-            ${existingStatus ? 'Add My Report (+1)' : 'Report Broken Item'}
-          </button>
-        </form>
-        <div id="result" style="margin-top:16px"></div>
-      </div>
+    headers: { 'Content-Type': ['text/html; charset=utf-8'] },
+    body: `<!doctype html><html lang="en"><head>
+      <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+      <title>Report Issue — ${esc(asset.name)}</title>
+      <style>${baseStyles()}</style>
+    </head><body>
+      <main class="shell">
+        <section id="offline-banner" class="banner-warn" role="alert" aria-live="assertive" style="display:none">
+          <strong>You are offline</strong>
+          <div>Check your Wi-Fi or mobile data connection, then tap Submit report again.</div>
+        </section>
+
+        <section id="form-card" class="card">
+          <div class="eyebrow">Fix It • ${esc(asset.category)}</div>
+          <h1>${esc(asset.name)}</h1>
+          <p class="meta">${esc(asset.location)} • ${esc(asset.category)}</p>
+
+          ${statusBanner}
+
+          <form id="f" novalidate>
+            <div class="field">
+              <label for="note">Issue summary</label>
+              <input id="note" name="note" type="text" required maxlength="300" autocomplete="off" placeholder="e.g., Flickering display or paper jam" aria-describedby="note-err" />
+              <div class="chips" role="group" aria-label="Quick issue picks">
+                ${chipsHtml}
+              </div>
+              <div id="note-err" class="err-msg" role="alert" aria-live="polite" style="display:none"></div>
+            </div>
+
+            <div class="field">
+              <label for="photo">Photo (optional)</label>
+              <input id="photo" class="sr-file" type="file" accept="image/*" capture="environment" />
+              <label for="photo" class="camera-btn">Take photo</label>
+              <div id="thumb-wrap" class="thumb-wrap">
+                <img id="thumb-img" class="thumb-img" alt="Selected photo preview" />
+                <div class="thumb-meta" id="thumb-name">Photo attached</div>
+                <button type="button" id="clear-photo" class="clear-photo">Remove</button>
+              </div>
+            </div>
+
+            <button id="btn" type="submit" class="btn-primary">
+              ${existingStatus ? 'Add My Report (+1)' : 'Submit Report'}
+            </button>
+          </form>
+
+          <div id="result" aria-live="polite" style="margin-top:16px"></div>
+        </section>
+
+        <section id="success-card" class="card" aria-live="polite" style="display:none"></section>
+      </main>
+
       <script>
+        const STATUS_URL = ${JSON.stringify(statusUrl)};
+        let submitting = false;
+
         function getReporterId() {
           let id = localStorage.getItem('fixit_rid');
-          if (!id) { id = 'r_' + Math.random().toString(36).slice(2) + Date.now().toString(36); localStorage.setItem('fixit_rid', id); }
+          if (!id) {
+            id = 'r_' + Math.random().toString(36).slice(2) + Date.now().toString(36);
+            localStorage.setItem('fixit_rid', id);
+          }
           return id;
         }
+
+        function setButtonLoading(isLoading, text) {
+          const btn = document.getElementById('btn');
+          btn.disabled = isLoading;
+          btn.setAttribute('aria-busy', isLoading ? 'true' : 'false');
+          if (isLoading) {
+            btn.innerHTML = '<span class="spinner" aria-hidden="true"></span><span>' + text + '</span>';
+          } else {
+            btn.textContent = text;
+          }
+        }
+
+        function showFieldError(msg) {
+          const errEl = document.getElementById('note-err');
+          errEl.textContent = msg;
+          errEl.style.display = 'block';
+        }
+
+        function clearFieldError() {
+          const errEl = document.getElementById('note-err');
+          errEl.textContent = '';
+          errEl.style.display = 'none';
+        }
+
+        document.querySelectorAll('.chip').forEach((chip) => {
+          chip.addEventListener('click', () => {
+            const val = chip.getAttribute('data-chip') || '';
+            const input = document.getElementById('note');
+            input.value = val;
+            clearFieldError();
+            document.querySelectorAll('.chip').forEach(c => c.setAttribute('aria-pressed', 'false'));
+            chip.setAttribute('aria-pressed', 'true');
+            input.focus();
+          });
+        });
+
+        const photoInput = document.getElementById('photo');
+        const thumbWrap = document.getElementById('thumb-wrap');
+        const thumbImg = document.getElementById('thumb-img');
+        const thumbName = document.getElementById('thumb-name');
+        const clearPhotoBtn = document.getElementById('clear-photo');
+
+        photoInput.addEventListener('change', () => {
+          const file = photoInput.files && photoInput.files[0];
+          if (!file) {
+            thumbWrap.classList.remove('visible');
+            return;
+          }
+          const url = URL.createObjectURL(file);
+          thumbImg.src = url;
+          thumbName.textContent = file.name || 'Captured photo';
+          thumbWrap.classList.add('visible');
+        });
+
+        clearPhotoBtn.addEventListener('click', () => {
+          photoInput.value = '';
+          thumbImg.removeAttribute('src');
+          thumbWrap.classList.remove('visible');
+        });
+
+        function updateOfflineBanner() {
+          const banner = document.getElementById('offline-banner');
+          banner.style.display = navigator.onLine ? 'none' : 'block';
+        }
+        window.addEventListener('online', updateOfflineBanner);
+        window.addEventListener('offline', updateOfflineBanner);
+        updateOfflineBanner();
+
         async function compressImage(file) {
           return new Promise((resolve) => {
             const img = new Image();
@@ -413,31 +1136,79 @@ export const webHandler = async (req) => {
             img.src = URL.createObjectURL(file);
           });
         }
-        async function submitReport(e) {
+
+        function escClient(v) {
+          return String(v || '').replace(/[&<>"']/g, c => ({
+            '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+          }[c]));
+        }
+
+        function renderSuccessScreen(data) {
+          const formCard = document.getElementById('form-card');
+          const successCard = document.getElementById('success-card');
+          const reporterLine = data.collapsed
+            ? 'Already reported by ' + escClient(data.otherReportersCount) + ' others. We added your report.'
+            : 'You are reporter #' + escClient(data.count);
+
+          successCard.innerHTML =
+            '<div class="check-circle" aria-hidden="true">✓</div>' +
+            '<h1>' + (data.collapsed ? 'Report added' : 'Report received') + '</h1>' +
+            '<p class="meta">' + reporterLine + '</p>' +
+            '<span class="status-chip">' + escClient(data.status || 'Reported') + '</span>' +
+            '<div class="key-box">' +
+              '<div class="eyebrow" style="margin-bottom:4px">Ticket Key</div>' +
+              '<div class="key-val">' + escClient(data.issueKey) + '</div>' +
+            '</div>' +
+            '<a class="btn-primary" href="' + escClient(STATUS_URL) + '">View Status Tracker</a>';
+
+          formCard.style.display = 'none';
+          successCard.style.display = 'block';
+        }
+
+        document.getElementById('f').addEventListener('submit', async (e) => {
           e.preventDefault();
-          const btn = document.getElementById('btn');
+          if (submitting) return;
+
+          if (!navigator.onLine) {
+            updateOfflineBanner();
+            showFieldError('No internet connection. Reconnect and try again.');
+            return;
+          }
+
+          const noteVal = document.getElementById('note').value.trim();
+          if (!noteVal) {
+            showFieldError('Please describe the issue or pick an option above.');
+            document.getElementById('note').focus();
+            return;
+          }
+          clearFieldError();
+
+          submitting = true;
           const resBox = document.getElementById('result');
-          btn.disabled = true; btn.textContent = 'Submitting...';
+          resBox.innerHTML = '';
+          setButtonLoading(true, 'Submitting...');
+
           try {
-            const file = document.getElementById('photo').files[0];
+            const file = photoInput.files && photoInput.files[0];
             const photoBase64 = file ? await compressImage(file) : null;
             const r = await fetch(window.location.href, {
               method: 'POST',
               headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({ note: document.getElementById('note').value, photoBase64, reporterId: getReporterId() })
+              body: JSON.stringify({ note: noteVal, photoBase64, reporterId: getReporterId() })
             });
             const data = await r.json();
-            if (!r.ok) throw new Error(data.error || 'Failed');
-            resBox.innerHTML = '<div style="background:#ecfdf5;border:1px solid #10b981;border-radius:10px;padding:14px;color:#065f46">' +
-              '<strong>' + (data.collapsed ? 'Added to existing ticket!' : 'Report submitted!') + '</strong><br/>' +
-              'Ticket: <strong>' + data.issueKey + '</strong> • Reporters: <strong>' + data.count + '</strong> • Priority: <strong>' + data.priority + '</strong>' +
-              '</div>';
-            btn.textContent = 'Submitted';
+            if (!r.ok) {
+              const errText = data.nextStep ? (data.error + ' ' + data.nextStep) : (data.error || 'Could not submit report.');
+              throw new Error(errText);
+            }
+            renderSuccessScreen(data);
           } catch (err) {
-            resBox.innerHTML = '<div style="color:#b91c1c">' + err.message + '</div>';
-            btn.disabled = false; btn.textContent = 'Try Again';
+            const offlineHint = !navigator.onLine ? ' Check your connection and retry.' : '';
+            resBox.innerHTML = '<div class="err-msg" role="alert">' + escClient(err.message) + escClient(offlineHint) + '</div>';
+            submitting = false;
+            setButtonLoading(false, 'Try Again');
           }
-        }
+        });
       </script>
     </body></html>`
   };
@@ -454,4 +1225,3 @@ export const getTicketAction = async ({ issueKey }) => {
     priority: data.fields.priority?.name
   };
 };
-

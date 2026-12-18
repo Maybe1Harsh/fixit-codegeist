@@ -8,11 +8,11 @@ const resolver = new Resolver();
 const ASSET_INDEX_KEY = 'asset:ids';
 
 const DEMO_ASSETS = [
-  { id: 'projector-204', name: 'Projector Room 204', location: 'Block A, 2nd Floor', category: 'av_equipment' },
-  { id: 'printer-lobby-1', name: 'Lobby Multifunction Printer', location: 'Main Lobby, Ground Floor', category: 'printer' },
-  { id: 'hvac-301', name: 'Conference Room 301 AC', location: 'Block B, 3rd Floor', category: 'hvac' },
-  { id: 'panel-b1-main', name: 'Basement Distribution Panel', location: 'Basement B1, Utility Alcove', category: 'electrical' },
-  { id: 'sink-pantry-2', name: '2nd Floor Pantry Sink Line', location: 'Block A, 2nd Floor Pantry', category: 'water_leak' }
+  { id: 'hostel-b-ro-purifier', name: 'Hostel B RO purifier', location: 'Hostel B, Ground Floor', category: 'ro_water_purifier' },
+  { id: 'lab-3-wifi-router', name: 'Lab 3 Wi-Fi router', location: 'Academic Block, Lab 3', category: 'wifi' },
+  { id: 'library-printer', name: 'Library printer', location: 'Central Library, 1st Floor', category: 'printer' },
+  { id: 'mess-hall-fan', name: 'Mess hall fan', location: 'Main Mess Hall', category: 'fan_or_ac' },
+  { id: 'block-c-lift', name: 'Block C lift', location: 'Block C, Lobby', category: 'lift' }
 ];
 
 function slugifyId(raw) {
@@ -24,15 +24,24 @@ function slugifyId(raw) {
     .slice(0, 48);
 }
 
-async function listDeskRequestTypes(projectKey) {
-  if (!projectKey) return [];
+async function listServiceDesks() {
   const sdRes = await api.asUser().requestJira(route`/rest/servicedeskapi/servicedesk`);
   if (!sdRes.ok) return [];
   const sdData = await sdRes.json();
-  const desk = (sdData.values || []).find(d => d.projectKey === projectKey);
+  return (sdData.values || []).map(d => ({
+    key: d.projectKey,
+    name: d.projectName || d.projectKey,
+    serviceDeskId: String(d.id)
+  }));
+}
+
+async function listDeskRequestTypes(projectKey) {
+  if (!projectKey) return [];
+  const desks = await listServiceDesks();
+  const desk = desks.find(d => d.key === projectKey);
   if (!desk) return [];
 
-  const rtRes = await api.asUser().requestJira(route`/rest/servicedeskapi/servicedesk/${desk.id}/requesttype`);
+  const rtRes = await api.asUser().requestJira(route`/rest/servicedeskapi/servicedesk/${desk.serviceDeskId}/requesttype`);
   if (!rtRes.ok) return [];
   const rtData = await rtRes.json();
   return (rtData.values || []).map(rt => ({
@@ -65,16 +74,28 @@ async function getStoredAssetsWithUrls() {
   return { items, webUrl };
 }
 
+async function seedDemoAssetsIntoKvs() {
+  const ids = (await kvs.get(ASSET_INDEX_KEY)) || [];
+  const nextIds = [...ids];
+
+  for (const demo of DEMO_ASSETS) {
+    const existing = await kvs.get(`asset:${demo.id}`);
+    if (!existing) {
+      await kvs.set(`asset:${demo.id}`, { ...demo, createdAt: new Date().toISOString() });
+    }
+    if (!nextIds.includes(demo.id)) {
+      nextIds.push(demo.id);
+    }
+  }
+
+  await kvs.set(ASSET_INDEX_KEY, nextIds);
+  const { items: assets } = await getStoredAssetsWithUrls();
+  return assets;
+}
+
 resolver.define('getAdminState', async () => {
   const cfg = (await kvs.get('cfg')) || { projectKey: '', requestTypeId: '' };
-
-  const sdRes = await api.asUser().requestJira(route`/rest/servicedeskapi/servicedesk`);
-  const sdData = sdRes.ok ? await sdRes.json() : { values: [] };
-  const projects = (sdData.values || []).map(d => ({
-    key: d.projectKey,
-    name: d.projectName || d.projectKey,
-    serviceDeskId: String(d.id)
-  }));
+  const projects = await listServiceDesks();
 
   const activeProjectKey = cfg.projectKey || projects[0]?.key || '';
   const requestTypes = await listDeskRequestTypes(activeProjectKey);
@@ -86,6 +107,7 @@ resolver.define('getAdminState', async () => {
       requestTypeId: cfg.requestTypeId || requestTypes[0]?.id || '',
       saved: Boolean(cfg.projectKey && cfg.requestTypeId)
     },
+    hasServiceProject: projects.length > 0,
     projects,
     requestTypes,
     assets,
@@ -134,22 +156,43 @@ resolver.define('registerAsset', async ({ payload }) => {
 });
 
 resolver.define('loadDemoData', async () => {
-  const ids = (await kvs.get(ASSET_INDEX_KEY)) || [];
-  const nextIds = [...ids];
+  const assets = await seedDemoAssetsIntoKvs();
+  return { ok: true, count: DEMO_ASSETS.length, assets };
+});
 
-  for (const demo of DEMO_ASSETS) {
-    const existing = await kvs.get(`asset:${demo.id}`);
-    if (!existing) {
-      await kvs.set(`asset:${demo.id}`, { ...demo, createdAt: new Date().toISOString() });
-    }
-    if (!nextIds.includes(demo.id)) {
-      nextIds.push(demo.id);
-    }
+resolver.define('quickSetup', async () => {
+  const projects = await listServiceDesks();
+  const firstDesk = projects[0];
+  if (!firstDesk) {
+    return {
+      ok: false,
+      reason: 'NO_JSM_PROJECT',
+      error:
+        'No Jira Service Management project found on this site. Go to Projects -> Create project -> Service Management, create a service project, and click Quick Setup again.'
+    };
   }
 
-  await kvs.set(ASSET_INDEX_KEY, nextIds);
-  const { items: assets } = await getStoredAssetsWithUrls();
-  return { ok: true, count: DEMO_ASSETS.length, assets };
+  const requestTypes = await listDeskRequestTypes(firstDesk.key);
+  const defaultRequestTypeId = requestTypes[0]?.id || '';
+  const existingCfg = (await kvs.get('cfg')) || {};
+  const nextCfg = {
+    projectKey: existingCfg.projectKey || firstDesk.key,
+    requestTypeId: existingCfg.requestTypeId || defaultRequestTypeId,
+    serviceDeskId: firstDesk.serviceDeskId,
+    updatedAt: new Date().toISOString()
+  };
+
+  await kvs.set('cfg', nextCfg);
+  const assets = await seedDemoAssetsIntoKvs();
+
+  return {
+    ok: true,
+    cfg: { ...nextCfg, saved: Boolean(nextCfg.projectKey) },
+    projects,
+    requestTypes,
+    assets,
+    count: DEMO_ASSETS.length
+  };
 });
 
 export const handler = resolver.getDefinitions();

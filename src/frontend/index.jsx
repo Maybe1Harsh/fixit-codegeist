@@ -7,6 +7,7 @@ import ForgeReconciler, {
   Label,
   Link,
   Lozenge,
+  SectionMessage,
   Select,
   Stack,
   Text,
@@ -51,7 +52,7 @@ const App = () => {
       setRequestTypeId(state.cfg?.requestTypeId || '');
       setAssets(state.assets || []);
     } catch (err) {
-      setBanner({ appearance: 'removed', text: err.message || 'Failed to load Fix It admin state.' });
+      setBanner({ appearance: 'error', text: err.message || 'Failed to load Fix It admin state.' });
     } finally {
       setLoading(false);
     }
@@ -75,7 +76,7 @@ const App = () => {
     try {
       const res = await invoke('saveConfig', { projectKey, requestTypeId });
       if (!res.ok) {
-        setBanner({ appearance: 'removed', text: res.error });
+        setBanner({ appearance: 'error', text: res.error });
       } else {
         setBanner({
           appearance: 'success',
@@ -83,7 +84,7 @@ const App = () => {
         });
       }
     } catch (err) {
-      setBanner({ appearance: 'removed', text: err.message || 'Could not save setup.' });
+      setBanner({ appearance: 'error', text: err.message || 'Could not save setup.' });
     } finally {
       setSavingCfg(false);
     }
@@ -100,7 +101,7 @@ const App = () => {
         category: assetCategory
       });
       if (!res.ok) {
-        setBanner({ appearance: 'removed', text: res.error });
+        setBanner({ appearance: 'error', text: res.error });
       } else {
         setAssets(res.assets || []);
         setAssetIdInput('');
@@ -109,7 +110,7 @@ const App = () => {
         setBanner({ appearance: 'success', text: `Registered asset "${res.asset.name}" (${res.asset.id}).` });
       }
     } catch (err) {
-      setBanner({ appearance: 'removed', text: err.message || 'Could not register asset.' });
+      setBanner({ appearance: 'error', text: err.message || 'Could not register asset.' });
     } finally {
       setSavingAsset(false);
     }
@@ -123,7 +124,7 @@ const App = () => {
       setAssets(res.assets || []);
       setBanner({ appearance: 'success', text: `Loaded ${res.count} demo assets with signed QR & sticker links.` });
     } catch (err) {
-      setBanner({ appearance: 'removed', text: err.message || 'Failed to load demo data.' });
+      setBanner({ appearance: 'error', text: err.message || 'Failed to load demo data.' });
     } finally {
       setLoadingDemo(false);
     }
@@ -149,9 +150,9 @@ const App = () => {
         <Heading as="h2">Fix It — Facilities QR Admin</Heading>
 
         {banner && (
-          <Inline space="space.100" alignBlock="center">
-            <Lozenge appearance={banner.appearance}>{banner.text}</Lozenge>
-          </Inline>
+          <SectionMessage appearance={banner.appearance}>
+            <Text>{banner.text}</Text>
+          </SectionMessage>
         )}
 
         <Box padding="space.200" backgroundColor="color.background.neutral.subtle">
