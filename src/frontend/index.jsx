@@ -16,43 +16,54 @@ import ForgeReconciler, {
 import { invoke } from '@forge/bridge';
 
 const CATEGORIES = [
-  { label: 'AV Equipment', value: 'av_equipment' },
+  { label: 'RO water purifier', value: 'ro_water_purifier' },
+  { label: 'Mess', value: 'mess' },
+  { label: 'Lift', value: 'lift' },
+  { label: 'Fan or AC', value: 'fan_or_ac' },
+  { label: 'Wi-Fi', value: 'wifi' },
+  { label: 'Washroom', value: 'washroom' },
+  { label: 'Inverter or generator', value: 'inverter_or_generator' },
   { label: 'Printer', value: 'printer' },
-  { label: 'HVAC', value: 'hvac' },
-  { label: 'Electrical (Safety)', value: 'electrical' },
-  { label: 'Water Leak (Safety)', value: 'water_leak' },
-  { label: 'General', value: 'general' }
+  { label: 'Projector', value: 'projector' }
 ];
 
 const App = () => {
   const [loading, setLoading] = useState(true);
+  const [quickSettingUp, setQuickSettingUp] = useState(false);
+  const [setupComplete, setSetupComplete] = useState(false);
+  const [noProjectError, setNoProjectError] = useState(false);
+
   const [savingCfg, setSavingCfg] = useState(false);
   const [savingAsset, setSavingAsset] = useState(false);
   const [loadingDemo, setLoadingDemo] = useState(false);
+  const [showAdvanced, setShowAdvanced] = useState(false);
   const [banner, setBanner] = useState(null);
+  const [copiedId, setCopiedId] = useState(null);
 
   const [projects, setProjects] = useState([]);
   const [requestTypes, setRequestTypes] = useState([]);
   const [projectKey, setProjectKey] = useState('');
   const [requestTypeId, setRequestTypeId] = useState('');
 
-  const [assetIdInput, setAssetIdInput] = useState('');
   const [assetName, setAssetName] = useState('');
   const [assetLocation, setAssetLocation] = useState('');
-  const [assetCategory, setAssetCategory] = useState('av_equipment');
+  const [assetCategory, setAssetCategory] = useState('ro_water_purifier');
   const [assets, setAssets] = useState([]);
 
   async function loadInitial() {
     setLoading(true);
     try {
       const state = await invoke('getAdminState');
-      setProjects(state.projects || []);
+      const nextProjects = state.projects || [];
+      setProjects(nextProjects);
       setRequestTypes(state.requestTypes || []);
       setProjectKey(state.cfg?.projectKey || '');
       setRequestTypeId(state.cfg?.requestTypeId || '');
       setAssets(state.assets || []);
+      setSetupComplete(Boolean(state.cfg?.saved));
+      setNoProjectError(nextProjects.length === 0 && state.hasServiceProject === false);
     } catch (err) {
-      setBanner({ appearance: 'error', text: err.message || 'Failed to load Fix It admin state.' });
+      setBanner({ appearance: 'error', text: err.message || 'Could not load Fix It.' });
     } finally {
       setLoading(false);
     }
@@ -61,6 +72,38 @@ const App = () => {
   useEffect(() => {
     loadInitial();
   }, []);
+
+  async function handleQuickSetup() {
+    setQuickSettingUp(true);
+    setBanner(null);
+    setNoProjectError(false);
+    try {
+      const res = await invoke('quickSetup');
+      if (!res?.ok) {
+        if (res?.reason === 'NO_JSM_PROJECT') {
+          setNoProjectError(true);
+          setSetupComplete(false);
+        } else {
+          setBanner({ appearance: 'error', text: res?.error || 'Quick Setup could not complete.' });
+        }
+        return;
+      }
+      setProjects(res.projects || projects);
+      setRequestTypes(res.requestTypes || requestTypes);
+      setProjectKey(res.cfg?.projectKey || '');
+      setRequestTypeId(res.cfg?.requestTypeId || '');
+      setAssets(res.assets || []);
+      setSetupComplete(true);
+      setBanner({
+        appearance: 'success',
+        text: `Setup complete: connected to ${res.cfg?.projectKey} with ${res.count || 5} campus demo assets.`
+      });
+    } catch (err) {
+      setBanner({ appearance: 'error', text: err.message || 'Quick Setup failed.' });
+    } finally {
+      setQuickSettingUp(false);
+    }
+  }
 
   async function handleProjectChange(opt) {
     const nextKey = opt?.value || '';
@@ -78,9 +121,10 @@ const App = () => {
       if (!res.ok) {
         setBanner({ appearance: 'error', text: res.error });
       } else {
+        setSetupComplete(true);
         setBanner({
           appearance: 'success',
-          text: `Saved setup: tickets will open in ${projectKey} (Request Type ${requestTypeId}).`
+          text: `Saved setup for ${projectKey}.`
         });
       }
     } catch (err) {
@@ -95,7 +139,6 @@ const App = () => {
     setBanner(null);
     try {
       const res = await invoke('registerAsset', {
-        id: assetIdInput || assetName,
         name: assetName,
         location: assetLocation,
         category: assetCategory
@@ -104,13 +147,12 @@ const App = () => {
         setBanner({ appearance: 'error', text: res.error });
       } else {
         setAssets(res.assets || []);
-        setAssetIdInput('');
         setAssetName('');
         setAssetLocation('');
-        setBanner({ appearance: 'success', text: `Registered asset "${res.asset.name}" (${res.asset.id}).` });
+        setBanner({ appearance: 'success', text: `Added "${res.asset.name}".` });
       }
     } catch (err) {
-      setBanner({ appearance: 'error', text: err.message || 'Could not register asset.' });
+      setBanner({ appearance: 'error', text: err.message || 'Could not add asset.' });
     } finally {
       setSavingAsset(false);
     }
@@ -122,18 +164,32 @@ const App = () => {
     try {
       const res = await invoke('loadDemoData');
       setAssets(res.assets || []);
-      setBanner({ appearance: 'success', text: `Loaded ${res.count} demo assets with signed QR & sticker links.` });
+      setBanner({ appearance: 'success', text: `Loaded ${res.count} demo assets.` });
     } catch (err) {
-      setBanner({ appearance: 'error', text: err.message || 'Failed to load demo data.' });
+      setBanner({ appearance: 'error', text: err.message || 'Could not load demo assets.' });
     } finally {
       setLoadingDemo(false);
+    }
+  }
+
+  async function handleCopyReportLink(item) {
+    try {
+      if (navigator?.clipboard?.writeText) {
+        await navigator.clipboard.writeText(item.reportUrl);
+        setCopiedId(item.id);
+        setTimeout(() => setCopiedId(null), 2000);
+      } else {
+        setBanner({ appearance: 'info', text: `Report link: ${item.reportUrl}` });
+      }
+    } catch {
+      setBanner({ appearance: 'info', text: `Report link: ${item.reportUrl}` });
     }
   }
 
   if (loading) {
     return (
       <Box padding="space.300">
-        <Text>Loading Fix It Admin...</Text>
+        <Text>Loading Fix It...</Text>
       </Box>
     );
   }
@@ -147,7 +203,10 @@ const App = () => {
   return (
     <Box padding="space.300">
       <Stack space="space.300">
-        <Heading as="h2">Fix It — Facilities QR Admin</Heading>
+        <Inline space="space.150" alignBlock="center">
+          <Heading as="h2">Fix It</Heading>
+          {setupComplete && <Lozenge appearance="success">Setup complete</Lozenge>}
+        </Inline>
 
         {banner && (
           <SectionMessage appearance={banner.appearance}>
@@ -155,70 +214,58 @@ const App = () => {
           </SectionMessage>
         )}
 
+        {noProjectError && (
+          <SectionMessage appearance="warning" title="No Jira Service Management project found">
+            <Stack space="space.075">
+              <Text>1. Open Projects in Jira and click Create project.</Text>
+              <Text>2. Choose Service Management (for example, Facilities or General service management).</Text>
+              <Text>3. Come back here and click Quick Setup.</Text>
+            </Stack>
+          </SectionMessage>
+        )}
+
         <Box padding="space.200" backgroundColor="color.background.neutral.subtle">
           <Stack space="space.150">
-            <Heading as="h3">1. Site Setup (Target JSM Space & Request Type)</Heading>
-            <Label labelFor="proj-select">JSM Project</Label>
-            <Select
-              inputId="proj-select"
-              options={projectOptions}
-              value={selectedProjectOpt}
-              onChange={handleProjectChange}
-              placeholder="Select a JSM project"
-            />
-            <Label labelFor="req-select">Request Type</Label>
-            <Select
-              inputId="req-select"
-              options={reqTypeOptions}
-              value={selectedReqTypeOpt}
-              onChange={(opt) => setRequestTypeId(opt?.value || '')}
-              placeholder="Select a request type"
-            />
-            <Inline space="space.150">
-              <Button appearance="primary" isLoading={savingCfg} onClick={handleSaveConfig}>
-                Save Setup
+            <Heading as="h3">Quick Setup</Heading>
+            <Text>
+              Connects to your first service desk, saves the default setup, and loads sample campus assets.
+            </Text>
+            <Inline space="space.150" alignBlock="center">
+              <Button appearance="primary" isLoading={quickSettingUp} onClick={handleQuickSetup}>
+                Quick Setup
               </Button>
+              {projectKey && <Text>Space: {projectKey}</Text>}
             </Inline>
           </Stack>
         </Box>
 
         <Box padding="space.200" backgroundColor="color.background.neutral.subtle">
           <Stack space="space.150">
-            <Heading as="h3">2. Register Asset & Demo Data</Heading>
-            <Label labelFor="asset-id">Asset ID (optional slug, e.g. projector-204)</Label>
-            <Textfield
-              id="asset-id"
-              value={assetIdInput}
-              onChange={(e) => setAssetIdInput(e.target.value)}
-              placeholder="projector-204"
-            />
-            <Label labelFor="asset-name">Asset Name</Label>
+            <Heading as="h3">Add asset</Heading>
+            <Label labelFor="asset-name">Name</Label>
             <Textfield
               id="asset-name"
               value={assetName}
               onChange={(e) => setAssetName(e.target.value)}
-              placeholder="Projector Room 204"
+              placeholder="Hostel B RO purifier"
             />
             <Label labelFor="asset-loc">Location</Label>
             <Textfield
               id="asset-loc"
               value={assetLocation}
               onChange={(e) => setAssetLocation(e.target.value)}
-              placeholder="Block A, 2nd Floor"
+              placeholder="Hostel B, Ground Floor"
             />
             <Label labelFor="asset-cat">Category</Label>
             <Select
               inputId="asset-cat"
               options={CATEGORIES}
               value={selectedCategoryOpt}
-              onChange={(opt) => setAssetCategory(opt?.value || 'general')}
+              onChange={(opt) => setAssetCategory(opt?.value || 'ro_water_purifier')}
             />
             <Inline space="space.150">
               <Button appearance="primary" isLoading={savingAsset} onClick={handleRegisterAsset}>
-                Register Asset
-              </Button>
-              <Button appearance="subtle" isLoading={loadingDemo} onClick={handleLoadDemo}>
-                Load demo data
+                Add asset
               </Button>
             </Inline>
           </Stack>
@@ -226,9 +273,9 @@ const App = () => {
 
         <Box padding="space.200" backgroundColor="color.background.neutral.subtle">
           <Stack space="space.150">
-            <Heading as="h3">3. Registered Assets ({assets.length})</Heading>
+            <Heading as="h3">Assets ({assets.length})</Heading>
             {assets.length === 0 ? (
-              <Text>No assets registered yet. Click "Load demo data" or register an asset above.</Text>
+              <Text>No assets yet. Click Quick Setup above or add an asset.</Text>
             ) : (
               assets.map((item) => (
                 <Box key={item.id} padding="space.150" backgroundColor="color.background.input">
@@ -242,18 +289,61 @@ const App = () => {
                         </Lozenge>
                       )}
                     </Inline>
-                    <Text>ID: {item.id} • {item.location}</Text>
-                    <Inline space="space.200">
+                    <Text>{item.location}</Text>
+                    <Inline space="space.150" alignBlock="center">
                       <Link href={item.printUrl} openNewTab>
-                        Print QR Sticker
+                        Print sticker
                       </Link>
-                      <Link href={item.reportUrl} openNewTab>
-                        Open Report Form
-                      </Link>
+                      <Button appearance="subtle" onClick={() => handleCopyReportLink(item)}>
+                        {copiedId === item.id ? 'Copied' : 'Copy report link'}
+                      </Button>
                     </Inline>
                   </Stack>
                 </Box>
               ))
+            )}
+          </Stack>
+        </Box>
+
+        <Box padding="space.200" backgroundColor="color.background.neutral.subtle">
+          <Stack space="space.150">
+            <Inline space="space.150" alignBlock="center">
+              <Heading as="h3">Advanced</Heading>
+              <Button appearance="subtle" onClick={() => setShowAdvanced((v) => !v)}>
+                {showAdvanced ? 'Hide' : 'Show'}
+              </Button>
+            </Inline>
+
+            {showAdvanced && (
+              <Stack space="space.150">
+                <Label labelFor="proj-select">Service project</Label>
+                <Select
+                  inputId="proj-select"
+                  options={projectOptions}
+                  value={selectedProjectOpt}
+                  onChange={handleProjectChange}
+                  placeholder="Select a service project"
+                />
+                <Label labelFor="req-select">Request type</Label>
+                <Select
+                  inputId="req-select"
+                  options={reqTypeOptions}
+                  value={selectedReqTypeOpt}
+                  onChange={(opt) => setRequestTypeId(opt?.value || '')}
+                  placeholder="Select a request type"
+                />
+                <Inline space="space.150">
+                  <Button appearance="primary" isLoading={savingCfg} onClick={handleSaveConfig}>
+                    Save setup
+                  </Button>
+                  <Button appearance="subtle" isLoading={loadingDemo} onClick={handleLoadDemo}>
+                    Load demo assets
+                  </Button>
+                </Inline>
+                <Text>
+                  Signing keys and thresholds are managed via Forge environment variables on the deployment.
+                </Text>
+              </Stack>
             )}
           </Stack>
         </Box>
