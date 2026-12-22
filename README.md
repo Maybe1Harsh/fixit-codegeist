@@ -1,52 +1,81 @@
-# Forge Hello World
+Fix It: scan, report, fixed
 
-This project contains a Forge app written in Javascript that displays `Hello World!` in a Jira Service Management Queue Page. 
+Scan a QR code on anything broken. Report it in 10 seconds with a photo, no account needed. Duplicate reports collapse into one ticket. The reporter sees live status.
 
-See [developer.atlassian.com/platform/forge/](https://developer.atlassian.com/platform/forge) for documentation and tutorials explaining Forge.
+Fix It is a Forge app for Jira Service Management with a Rovo technician agent, built for the Atlassian Codegeist 2026 hackathon (category: Apps for Business Teams, bonus: Best Agents).
 
-## Requirements
+The problem
 
-See [Set up Forge](https://developer.atlassian.com/platform/forge/set-up-forge/) for instructions to get set up.
+Every hostel, lab and office has an "out of order" sign on something. A broken RO purifier gets reported by 20 people across five WhatsApp groups, or by nobody. The maintenance team gets duplicates and noise, and reporters never hear back.
 
-## Quick start
+What Fix It does
+Zero-login reporting. Anyone with a phone scans the QR sticker on the asset, writes one line, optionally adds a photo, and submits. No Atlassian account needed.
+Duplicate collapsing. Reports on the same open asset do not create new tickets. They add a comment, the photo and a unique-reporter count to the existing ticket. Two simultaneous scans still produce exactly one ticket (atomic claim in Forge KVS).
+Automatic priority escalation. More unique reporters means higher priority. Safety categories (electrical, fire, water leak) escalate one level extra. Every escalation adds an internal comment explaining why.
+Live status page. Reporters see Reported, Assigned, In progress or Fixed, plus how many people reported the same problem. A button shares the status on WhatsApp.
+Rovo technician agent. Fix It Technician Copilot reads a ticket through the get-fixit-ticket action and returns category, urgency and troubleshooting checks for the technician.
+One-click admin. A single admin screen: Quick Setup, an asset list with Print sticker and Copy report link, and a 3-field Add asset form. Advanced settings are collapsed.
+Campus-ready. Presets for RO purifier, mess, lift, fan or AC, Wi-Fi, washroom, inverter or generator, printer and projector. Printable A6 stickers carry English and Hindi call-to-action lines.
+Try it in 3 minutes (for judges)
+Path A: no install (reporter experience)
+Open a live demo report link on your phone or laptop:
+Hostel B RO purifier: <LIVE_DEMO_LINK_1>
+Lab 3 Wi-Fi router: <LIVE_DEMO_LINK_2>
+Pick a symptom, optionally attach a photo, and submit.
+Open the same link in a second browser or an incognito tab and submit again. The ticket count goes up, and no second ticket is created.
+Path B: install on your own site (technician and admin experience)
+Open the install link: <INSTALL_LINK>. Your site needs Jira Service Management and you need Site Admin access.
+Open a service project, then open fixit-codegeist from the project sidebar.
+Click Quick Setup. It picks your service project and loads five demo campus assets.
+Click Print sticker or Copy report link on any asset and submit a test report.
+Open the created ticket. To try the agent, open Rovo chat, select Fix It Technician Copilot, and ask it to triage the ticket. Rovo must be enabled on your site.
+Troubleshooting
+Needs Site Admin. Confirm you have Site Admin access on the Atlassian site before installing.
+JSM must be on the site. Jira Software-only sites have no service desk.
+Create a service project first. If Quick Setup finds no project, go to Projects, Create project, Service management, then click Quick Setup again.
+Rovo agent not visible. Rovo chat is not available on every free developer site. Use a Rovo-enabled site.
+How it works
+Phone scan -> public URL (Forge web trigger + HMAC-signed token) -> report form
+Form POST  -> web trigger function:
+  1. verify token (HMAC-SHA256) -> asset id
+  2. rate limit by token
+  3. atomic claim in Forge KVS (FAIL_IF_EXISTS)
+  4a. no open ticket -> create JSM request (as app), save open:<assetId>
+  4b. open ticket    -> add comment + photo, add unique reporter, escalate priority
+  5. return friendly status
+Admin UI (Forge UI Kit queue page): Quick Setup, assets, sticker and link buttons
+Rovo agent + action: fixit-agent -> get-fixit-ticket
 
-- Modify your app frontend by editing the `src/frontend/index.jsx` file.
+Security: each QR carries an asset id and a signed token. The secret is an encrypted Forge variable, requests are rate limited per token, text is escaped, and uploads are limited to images of bounded size. No personal data is collected by default.
 
-- Modify your app backend by editing the `src/resolvers/index.js` file to define resolver functions. See [Forge resolvers](https://developer.atlassian.com/platform/forge/runtime-reference/custom-ui-resolver/) for documentation on resolver functions.
+Forge modules used: webtrigger, function, jiraServiceManagement:queuePage, rovo:agent, action, Forge KVS (@forge/kvs), @forge/api.
 
-- Build and deploy your app by running:
-```
+Real-world use
+
+Fix It fits places with a maintenance or estate team and no easy way to receive reports: college hostels, labs and libraries, offices and coworking spaces, housing societies, schools. Reporters need nothing. Staff need Jira Service Management access.
+
+Development
+
+Requirements: Node.js 22 or 24 (LTS), the Forge CLI, and an Atlassian developer site with Jira Service Management. See Set up Forge.
+
+bash
+npm install -g @forge/cli
+forge login
+npm install
+forge variables set --encrypt TOKEN_SECRET <a long random string>
 forge deploy
-```
-
-- Install your app in an Atlassian site by running:
-```
 forge install
-```
+forge tunnel        # optional: local development
 
-- Develop your app by running `forge tunnel` to proxy invocations locally:
-```
-forge tunnel
-```
+Notes:
 
-### Notes
-- Use the `forge deploy` command when you want to persist code changes.
-- Use the `forge install` command when you want to install the app on a new site.
-- Once the app is installed on a site, the site picks up the new app changes you deploy without needing to rerun the install command.
-
-## Try It in 3 Minutes
-
-### Path A — No Install (Live Demo)
-1. Open a live demo report link on your phone or browser (e.g., `Hostel B RO purifier` or `Lab 3 Wi-Fi router`).
-2. Pick a symptom, optionally attach a photo, and submit.
-3. Open the same link in a second or incognito tab to confirm duplicate collapsing.
-
-### Path B — Install via Distribution Link
-1. Open the production distribution link and install `fixit-codegeist` on a site with Jira Service Management (requires Site Admin).
-2. Open `fixit-codegeist` from your JSM project sidebar and click **Quick Setup**.
-3. Open **Print sticker** or **Copy report link** on any asset and submit a test report.
-
-### Troubleshooting
-- **Needs Site Admin:** Confirm you have Site Admin access on the target Atlassian site before installing.
-- **JSM must be on the site:** The app targets Jira Service Management service desks; Jira Software-only sites will not expose a service desk.
-- **Create a service project first:** If Quick Setup reports no JSM project, create one under **Projects -> Create project -> Service Management**, then click **Quick Setup** again.
+Run forge deploy to persist code changes. Run forge install to add the app to a new site.
+DEMO_MODE must stay off in production. Demo data is only created by the admin Quick Setup button.
+Project layout: web trigger handler in src/index.js, admin UI in src/frontend/index.jsx, resolvers in src/resolvers/index.js.
+Roadmap
+Stalled-report watchdog: flag tickets with no technician action and mark them Delayed.
+Notify reporters when a ticket is fixed.
+Analytics: reports, duplicates avoided and time to fix per asset.
+Links
+Source: https://github.com/Maybe1Harsh/fixit-codegeist
+Forge documentation: https://developer.atlassian.com/platform/forge/
