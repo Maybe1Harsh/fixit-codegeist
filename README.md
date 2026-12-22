@@ -79,3 +79,5 @@ Analytics: reports, duplicates avoided and time to fix per asset.
 Links
 Source: https://github.com/Maybe1Harsh/fixit-codegeist
 Forge documentation: https://developer.atlassian.com/platform/forge/
+
+- **`fixit-codegeist` not visible in the sidebar.** In your service project, click the `...` menu next to **Queues**, toggle **Queues as tabs** OFF, and refresh the page.
